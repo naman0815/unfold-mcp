@@ -1,4 +1,4 @@
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
@@ -13,10 +13,38 @@ import type { InvestmentsData } from "./investments.js";
 // ─── Paths (same resolution the old index.ts used for the Go binary) ────────
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const cliPath = path.resolve(__dirname, "..", "..",
-  process.platform === "win32" ? "unfold_patched.exe" : "unfold_patched"
-);
-const cliDir = path.resolve(__dirname, "..", "..");
+const legacyCliDir = path.resolve(__dirname, "..", "..");
+const cliName = process.platform === "win32" ? "unfold_patched.exe" : "unfold_patched";
+const bundledCli = path.resolve(__dirname, "..", "bin", cliName); // shipped inside the deploy (tools/deploy_deno.py)
+const legacyCli = path.resolve(legacyCliDir, cliName);           // original layout: next to the repo
+const cliDir = legacyCliDir;
+let cliPathCache: string | null = null;
+
+/** Where the Go CLI lives. UNFOLD_CLI_PATH wins, then the bundled copy, then the original location.
+ *  Deploy assets arrive without the executable bit, so a bundled binary is copied to tmp and chmod'ed once. */
+function resolveCli(): string {
+  if (cliPathCache) return cliPathCache;
+  const env = process.env.UNFOLD_CLI_PATH;
+  if (env) return (cliPathCache = env);
+  if (fs.existsSync(bundledCli)) {
+    try { fs.accessSync(bundledCli, fs.constants.X_OK); return (cliPathCache = bundledCli); } catch { /* not executable */ }
+    const dest = path.join(os.tmpdir(), `fold-${cliName}`);
+    fs.copyFileSync(bundledCli, dest);
+    fs.chmodSync(dest, 0o755);
+    return (cliPathCache = dest);
+  }
+  return (cliPathCache = legacyCli);
+}
+
+/** One line for the boot log: can the Go CLI actually run here? */
+export function cliSelfCheck(): string {
+  try {
+    const p = resolveCli();
+    if (!fs.existsSync(p)) return `Go CLI: NOT FOUND (${p})`;
+    const r = spawnSync(p, ["--help"], { timeout: 10000 });
+    return `Go CLI: ${r.error ? "FAILED to run (" + r.error.message + ")" : "runs OK"} (${p})`;
+  } catch (e) { return `Go CLI: check failed (${(e as Error).message})`; }
+}
 
 export interface FoldAccount {
   id: string;
@@ -152,7 +180,7 @@ function runCli(args: string[], timeoutMs: number): Promise<{ code: number; stdo
     // -v enables the CLI's debug logging (zerolog to stderr) so a timeout still
     // tells us how far the process got (e.g. "sent OTP request" vs hung before
     // even making the HTTP call) instead of giving zero diagnostic signal.
-    const child = spawn(cliPath, [...args, "-v"], { cwd: cliDir });
+    const child = spawn(resolveCli(), [...args, "-v"], { cwd: cliDir });
     let stdout = "", stderr = "";
     child.stdout?.on("data", (d) => { stdout += d; });
     child.stderr?.on("data", (d) => { stderr += d; });

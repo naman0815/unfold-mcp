@@ -2720,6 +2720,7 @@ async function startHttpServer(): Promise<void> {
 
   app.listen(config.port, () => {
     console.error(`Fold MCP Server v6.0.0 listening on port ${config.port} (HTTP, /mcp)`);
+    console.error(accounts.cliSelfCheck());
   });
 }
 

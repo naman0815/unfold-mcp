@@ -10,3 +10,4 @@ unfold_patched
 fold-mcp/.env
 *.DS_Store
 
+fold-mcp/bin/
