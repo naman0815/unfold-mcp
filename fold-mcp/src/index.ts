@@ -2242,6 +2242,21 @@ async function startHttpServer(): Promise<void> {
   app.set("trust proxy", 1);
   app.use(express.json());
 
+  // One line per request (no bodies, no tokens) so a failing connector can be diagnosed from the
+  // host's logs: which route, the MCP method / tool name, status code and why a 401 happened.
+  app.use((req, res, next) => {
+    const t0 = Date.now();
+    res.on("finish", () => {
+      const b: any = req.body;
+      const rpc = b && typeof b === "object" && b.method
+        ? ` rpc=${b.method}${b.params?.name ? `:${b.params.name}` : ""}` : "";
+      const why = res.statusCode === 401 || res.statusCode === 403
+        ? ` www-authenticate=${String(res.getHeader("www-authenticate") ?? "").slice(0, 160)}` : "";
+      console.error(`[http] ${req.method} ${req.path} -> ${res.statusCode} ${Date.now() - t0}ms${rpc}${why}`);
+    });
+    next();
+  });
+
   const issuerUrl = new URL(config.publicBaseUrl);
   const oauthProvider = new TursoOAuthProvider();
   app.use(mcpAuthRouter({ provider: oauthProvider, issuerUrl }));
