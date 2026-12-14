@@ -435,16 +435,46 @@ const GET_SPENDING_BY_MODE_TOOL: Tool = {
   }
 };
 
+const WRITE_WARNING = "WRITE TOOL — changes your real Fold account. Safe by default: without confirm=true it only previews (nothing is written). Show the preview to the user and only call again with confirm=true after they agree.";
+
 const BOOKMARK_TRANSACTION_TOOL: Tool = {
   name: "bookmark_transaction",
-  description: "WRITE TOOL — changes your real Fold account. Bookmark (or un-bookmark) one transaction. Safe by default: without confirm=true it only previews the change (nothing is written). Show the preview to the user and only call again with confirm=true after they agree.",
+  description: `Bookmark (or un-bookmark) one transaction. ${WRITE_WARNING}`,
   inputSchema: {
     type: "object",
     required: ["transactionId"],
     properties: {
       transactionId: { type: "string", description: "The transaction UUID (shown as [ID: …] in transaction listings)." },
-      bookmarked:    { type: "boolean", description: "true = add bookmark (default), false = remove it.", default: true },
-      confirm:       { type: "boolean", description: "Must be true to actually write to Fold. Omit/false = preview only.", default: false }
+      confirm:       { type: "boolean", description: "Must be true to actually write to Fold. Omit/false = preview only.", default: false },
+      bookmarked: { type: "boolean", description: "true = add bookmark (default), false = remove it.", default: true }
+    }
+  }
+};
+
+const SET_TRANSACTION_NOTE_TOOL: Tool = {
+  name: "set_transaction_note",
+  description: `Set (or clear, with an empty string) the note on one transaction. ${WRITE_WARNING}`,
+  inputSchema: {
+    type: "object",
+    required: ["transactionId", "note"],
+    properties: {
+      transactionId: { type: "string", description: "The transaction UUID (shown as [ID: …] in transaction listings)." },
+      confirm:       { type: "boolean", description: "Must be true to actually write to Fold. Omit/false = preview only.", default: false },
+      note: { type: "string", description: "The note text (max 1000 chars). Empty string clears the note." }
+    }
+  }
+};
+
+const SET_CASH_FLOW_EXCLUSION_TOOL: Tool = {
+  name: "set_cash_flow_exclusion",
+  description: `Exclude (or include again) one transaction from cash-flow totals in Fold. ${WRITE_WARNING}`,
+  inputSchema: {
+    type: "object",
+    required: ["transactionId", "excluded"],
+    properties: {
+      transactionId: { type: "string", description: "The transaction UUID (shown as [ID: …] in transaction listings)." },
+      confirm:       { type: "boolean", description: "Must be true to actually write to Fold. Omit/false = preview only.", default: false },
+      excluded: { type: "boolean", description: "true = exclude from cash flow, false = include again." }
     }
   }
 };
@@ -762,7 +792,7 @@ for (const tool of [
   GET_UNUSUAL_TRANSACTIONS_TOOL, GET_CATEGORY_BREAKDOWN_TOOL, GET_SPENDING_STREAK_TOOL,
   GET_RECURRING_MERCHANTS_TOOL, COMPARE_PERIODS_TOOL, GET_SPENDING_FORECAST_TOOL,
   GET_ACCOUNT_BREAKDOWN_TOOL, GET_DAY_OF_WEEK_PATTERNS_TOOL, FULL_TEXT_SEARCH_TOOL,
-  BOOKMARK_TRANSACTION_TOOL,
+  BOOKMARK_TRANSACTION_TOOL, SET_TRANSACTION_NOTE_TOOL, SET_CASH_FLOW_EXCLUSION_TOOL,
   EXPORT_TRANSACTIONS_CSV_TOOL, GET_SAVINGS_RATE_TOOL,
   GET_INVESTMENTS_SUMMARY_TOOL, GET_MUTUAL_FUNDS_TOOL, GET_STOCK_HOLDINGS_TOOL,
   GET_EPF_BALANCE_TOOL, GET_EPF_HISTORY_TOOL, GET_NPS_ACCOUNTS_TOOL, GET_PPF_ACCOUNTS_TOOL,
@@ -784,6 +814,8 @@ for (const tool of [
 // single stdio process, but the HTTP transport serves one session per request
 // and needs a fresh Server per session. createServer() builds one; main() below
 // picks stdio (one instance, connected once) or HTTP (one instance per session).
+const WRITE_TOOLS = new Set(["bookmark_transaction", "set_transaction_note", "set_cash_flow_exclusion"]);
+
 function createServer(): Server {
 const server = new Server(
   { name: "fold-mcp", version: "6.0.0" },
@@ -803,6 +835,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     GET_SPENDING_BY_MODE_TOOL,
     CHECK_FOR_UPDATES_TOOL,
     BOOKMARK_TRANSACTION_TOOL,
+    SET_TRANSACTION_NOTE_TOOL,
+    SET_CASH_FLOW_EXCLUSION_TOOL,
     GET_WEEKLY_DIGEST_TOOL,
     GET_TAX_YEAR_REPORT_TOOL,
     GET_UNUSUAL_TRANSACTIONS_TOOL,
@@ -1257,27 +1291,51 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return { content: [{ type: "text", text }] };
     }
 
-    // ── bookmark_transaction (WRITE) ────────────────────────────────────────
-    if (request.params.name === "bookmark_transaction") {
-      const transactionId = String(request.params.arguments?.transactionId ?? "");
-      const bookmarked = request.params.arguments?.bookmarked !== false;
-      const confirm = request.params.arguments?.confirm === true;
+    // ── Write tools: bookmark_transaction / set_transaction_note / set_cash_flow_exclusion ──
+    if (WRITE_TOOLS.has(request.params.name)) {
+      const args = request.params.arguments ?? {};
+      const transactionId = String(args.transactionId ?? "");
+      const confirm = args.confirm === true;
 
-      const r = await accounts.bookmarkTransaction(foldAccountId, transactionId, bookmarked, !confirm);
-      const desc = `${r.before.type === "INCOMING" ? "+" : "-"}${fmtAmount(r.before.amount)} | ${truncate(r.before.narration, 60)}`;
+      let change: accounts.TransactionChange;
+      let verb: string;
+      if (request.params.name === "bookmark_transaction") {
+        const v = args.bookmarked !== false;
+        change = { kind: "bookmark", value: v };
+        verb = v ? "add a bookmark to" : "remove the bookmark from";
+      } else if (request.params.name === "set_transaction_note") {
+        if (typeof args.note !== "string") throw new Error("note (string) is required.");
+        change = { kind: "note", value: args.note };
+        verb = args.note === "" ? "clear the note on" : `set the note on`;
+      } else {
+        if (typeof args.excluded !== "boolean") throw new Error("excluded (true/false) is required.");
+        change = { kind: "cashflow_excluded", value: args.excluded };
+        verb = args.excluded ? "exclude from cash flow" : "include in cash flow again";
+      }
+
+      const r = await accounts.writeTransaction(foldAccountId, transactionId, change, !confirm);
+      const b = r.before;
+      const desc = `${b.type === "INCOMING" ? "+" : "-"}${fmtAmount(b.amount)} | ${truncate(b.narration, 60)}`;
+      const detail = change.kind === "note" ? ` to "${truncate(change.value, 80)}"` : "";
 
       if (!confirm) {
-        const noop = r.before.is_bookmarked === bookmarked;
         return { content: [{ type: "text", text:
           `PREVIEW ONLY — nothing was changed.\n${desc}\n` +
-          (noop
-            ? `Already ${bookmarked ? "bookmarked" : "not bookmarked"}; no change needed.`
-            : `Would ${bookmarked ? "add a bookmark to" : "remove the bookmark from"} this transaction. Call again with confirm=true to apply.`) }] };
+          (r.changed
+            ? `Would ${verb} this transaction${detail}. Call again with confirm=true to apply.`
+            : "Already in the requested state; no change needed.") }] };
       }
-      const now = r.after?.is_bookmarked;
+      if (!r.changed) {
+        return { content: [{ type: "text", text: `No change needed — already in the requested state.\n${desc}` }] };
+      }
+      const a = r.after!;
+      const confirmed =
+        change.kind === "bookmark" ? a.is_bookmarked === change.value :
+        change.kind === "note" ? (a.notes ?? "") === change.value :
+        a.excluded_from_cash_flow === change.value;
       return { content: [{ type: "text", text:
-        `${now === bookmarked ? "Done" : "WARNING: Fold did not report the expected state"}: ${desc}\n` +
-        `Bookmarked: ${r.before.is_bookmarked} → ${now}. (Local synced copy updates on your next sync_fold_data.)` }] };
+        `${confirmed ? "Done" : "WARNING: Fold did not report the expected state"}: ${desc}\n` +
+        `Applied: ${verb} this transaction${detail}. (Local synced copy updates on your next sync_fold_data.)` }] };
     }
 
     // ── check_for_updates ───────────────────────────────────────────────────

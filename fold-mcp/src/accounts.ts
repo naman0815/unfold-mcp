@@ -397,41 +397,110 @@ export async function getInvestments(accountId: string): Promise<InvestmentsData
   });
 }
 
-// ─── Writes ───────────────────────────────────────────────────────────────────
-export interface BookmarkResult {
+// ─── Writes (native TypeScript — no Go binary needed) ────────────────────────
+import { FoldClient, type TokenStore, type TransactionState } from "./foldApi.js";
+
+/** Where the Go CLI keeps its config in sqlite (single-account) mode — same dir logic as Go's os.UserConfigDir(). */
+function cliConfigPath(): string {
+  let dir: string;
+  if (process.platform === "darwin") dir = path.join(os.homedir(), "Library", "Application Support");
+  else if (process.platform === "win32") dir = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
+  else dir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  return path.join(dir, "unfold", "config.yaml");
+}
+
+function sqliteTokenStore(): TokenStore {
+  const file = cliConfigPath();
+  const read = () => (yaml.load(fs.readFileSync(file, "utf8")) as any) ?? {};
+  return {
+    async load() {
+      if (!fs.existsSync(file)) throw new Error("No Fold login found. Run `unfold_patched login` (or the setup guide) first.");
+      const c = read();
+      if (!c?.token?.access || !c?.token?.refresh || !c?.fold_user?.uuid) {
+        throw new Error("Fold login is incomplete in the CLI config. Log in again.");
+      }
+      return { access: c.token.access, refresh: c.token.refresh, deviceHash: c.device_hash ?? crypto.randomUUID(), userUuid: c.fold_user.uuid };
+    },
+    async saveTokens(access, refresh) {
+      const c = read();
+      c.token = { ...(c.token ?? {}), access, refresh };
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, yaml.dump(c), { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, file); // atomic: never leave a half-written token file
+    },
+  };
+}
+
+function tursoTokenStore(accountId: string): TokenStore {
+  return {
+    async load() {
+      const secrets = await getTurso().execute({
+        sql: `SELECT access_token, refresh_token, device_hash FROM fold_account_secrets WHERE fold_account_id = ?`,
+        args: [accountId],
+      });
+      const account = await getAccountRow(accountId);
+      const row = secrets.rows[0] as any;
+      if (!row?.access_token || !row?.refresh_token || !account?.foldUserUuid) {
+        throw new Error("This Fold account isn't fully linked (missing tokens). Re-link it with add_fold_account.");
+      }
+      return { access: row.access_token, refresh: row.refresh_token, deviceHash: row.device_hash ?? crypto.randomUUID(), userUuid: account.foldUserUuid };
+    },
+    async saveTokens(access, refresh) {
+      await getTurso().execute({
+        sql: `UPDATE fold_account_secrets SET access_token = ?, refresh_token = ? WHERE fold_account_id = ?`,
+        args: [access, refresh, accountId],
+      });
+    },
+  };
+}
+
+export type TransactionChange =
+  | { kind: "bookmark"; value: boolean }
+  | { kind: "note"; value: string }
+  | { kind: "cashflow_excluded"; value: boolean };
+
+export interface WriteResult {
   dry_run: boolean;
-  target_is_bookmarked: boolean;
-  before: { uuid: string; amount: number; type: string; narration: string; is_bookmarked: boolean };
-  after?: { is_bookmarked: boolean };
+  changed: boolean;
+  before: TransactionState;
+  after?: TransactionState;
+}
+
+function changeToFields(c: TransactionChange) {
+  switch (c.kind) {
+    case "bookmark": return { is_bookmarked: c.value };
+    case "note": return { notes: c.value };
+    case "cashflow_excluded": return { excluded_from_cash_flow: c.value };
+  }
+}
+
+function alreadyApplied(before: TransactionState, c: TransactionChange): boolean {
+  switch (c.kind) {
+    case "bookmark": return before.is_bookmarked === c.value;
+    case "note": return (before.notes ?? "") === c.value;
+    case "cashflow_excluded": return before.excluded_from_cash_flow === c.value;
+  }
 }
 
 /**
- * Bookmarks (or un-bookmarks) one transaction in Fold via the CLI's `bookmark` command.
- * With dryRun it only fetches current state — nothing is written to the Fold account.
+ * Applies one change to one transaction in Fold. With dryRun it only reads the current
+ * state (nothing is written). A change that's already in effect is a no-op (no write).
  */
-export async function bookmarkTransaction(
+export async function writeTransaction(
   accountId: string,
   transactionId: string,
-  bookmarked: boolean,
+  change: TransactionChange,
   dryRun: boolean
-): Promise<BookmarkResult> {
-  // The id ends up as a CLI argument and a URL path segment — only allow a UUID.
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(transactionId)) {
-    throw new Error("transactionId must be a Fold transaction UUID (the [ID: …] shown in transaction listings).");
+): Promise<WriteResult> {
+  if (change.kind === "note" && change.value.length > 1000) throw new Error("Note is too long (max 1000 characters).");
+  const client = new FoldClient(backend === "turso" ? tursoTokenStore(accountId) : sqliteTokenStore());
+  try {
+    const before = await client.getTransaction(transactionId);
+    if (dryRun) return { dry_run: true, changed: !alreadyApplied(before, change), before };
+    if (alreadyApplied(before, change)) return { dry_run: false, changed: false, before, after: before };
+    const after = await client.patchTransaction(transactionId, changeToFields(change));
+    return { dry_run: false, changed: true, before, after };
+  } catch (err: any) {
+    throw new Error(scrubSecrets(String(err?.message ?? err)));
   }
-  const flags = [...(bookmarked ? [] : ["--off"]), ...(dryRun ? ["--dry-run"] : [])];
-
-  const run = async (extra: string[]) => {
-    const { code, stdout, stderr } = await runCli(["bookmark", transactionId, ...flags, ...extra], 60_000);
-    if (code !== 0) throw new Error(`Bookmark failed: ${scrubSecrets(stderr.trim()) || "unknown error"}`);
-    try {
-      // The CLI also prints debug logs to stderr only; stdout is exactly one JSON line.
-      return JSON.parse(stdout.trim().split("\n").pop() ?? "") as BookmarkResult;
-    } catch {
-      throw new Error(`Failed to parse bookmark output: ${stdout.slice(0, 200)}`);
-    }
-  };
-
-  if (backend !== "turso") return run([]);
-  return withTempConfig(accountId, (tmpConfigPath) => run(["--config", tmpConfigPath]));
 }
