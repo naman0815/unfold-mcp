@@ -2254,6 +2254,35 @@ async function startHttpServer(): Promise<void> {
     res.status(200).json({ status: "ok" });
   });
 
+  // Stateless by default: every request gets its own Server + transport and nothing is
+  // remembered between requests. Serverless hosts (Deno Deploy, scale-to-zero PaaS) start and
+  // stop instances constantly, which wiped the in-memory session map and made clients see
+  // "No valid session ID provided". No tool keeps per-session state (account selection lives
+  // in the database), so this is safe. Set MCP_STATEFUL=1 to get the old session behaviour.
+  const stateful = process.env.MCP_STATEFUL === "1";
+
+  if (!stateful) {
+    app.post("/mcp", bearerAuth, async (req, res) => {
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      const server = createServer();
+      res.on("close", () => { transport.close().catch(() => {}); server.close().catch(() => {}); });
+      try {
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+      } catch (err) {
+        console.error("/mcp stateless request failed:", err);
+        if (!res.headersSent) {
+          res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
+        }
+      }
+    });
+    const notSupported = (_req: express.Request, res: express.Response) => {
+      res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed (stateless server)." }, id: null });
+    };
+    app.get("/mcp", bearerAuth, notSupported);
+    app.delete("/mcp", bearerAuth, notSupported);
+  }
+
   app.post("/mcp", bearerAuth, async (req, res) => {
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
     const method = (req.body as any)?.method;
@@ -2300,8 +2329,10 @@ async function startHttpServer(): Promise<void> {
     await transports[sessionId].handleRequest(req, res);
   };
 
-  app.get("/mcp", bearerAuth, handleSessionRequest);
-  app.delete("/mcp", bearerAuth, handleSessionRequest);
+  if (stateful) {
+    app.get("/mcp", bearerAuth, handleSessionRequest);
+    app.delete("/mcp", bearerAuth, handleSessionRequest);
+  }
 
   app.listen(config.port, () => {
     console.error(`Fold MCP Server v6.0.0 listening on port ${config.port} (HTTP, /mcp)`);

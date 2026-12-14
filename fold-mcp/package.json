@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc",
     "start": "node build/index.js",
-    "test:e2e": "tsc && node test/e2e-writes.mjs"
+    "test:e2e": "tsc && node test/e2e-writes.mjs && node test/e2e-http-stateless.mjs"
   },
   "dependencies": {
     "@libsql/client": "^0.14.0",

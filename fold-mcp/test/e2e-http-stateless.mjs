@@ -1,0 +1,100 @@
+// Integration test for the HTTP transport on a serverless-style host: the server process is
+// killed and restarted between calls, and the client keeps going. No session may be required.
+// Uses a local libsql file as the "Turso" db and a mock Fold API — no real services.
+import http from "http";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import assert from "assert/strict";
+import { spawn } from "child_process";
+import { fileURLToPath } from "url";
+import { createClient } from "@libsql/client";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const USER = "11111111-1111-1111-1111-111111111111";
+const TXN = "22222222-2222-2222-2222-222222222222";
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fold-http-"));
+const dbFile = path.join(tmp, "t.db");
+
+// seed db
+const db = createClient({ url: `file:${dbFile}` });
+await db.executeMultiple(fs.readFileSync(path.resolve(here, "..", "schema", "turso.sql"), "utf8"));
+await db.execute(`INSERT INTO fold_accounts (id,label,phone,fold_user_uuid,status,is_active) VALUES ('acc-1','Me','9999999999','${USER}','active',1)`);
+await db.execute(`INSERT INTO fold_account_secrets VALUES ('acc-1','valid-access','refresh-0','dev')`);
+await db.execute(`INSERT INTO oauth_tokens VALUES ('mcp-token','mcp-refresh','client-1','',${Math.floor(Date.now() / 1000) + 3600})`);
+db.close();
+
+// mock Fold
+const txn = { uuid: TXN, amount: 10, type: "OUTGOING", narration: "TEST", is_bookmarked: false, notes: null, excluded_from_cash_flow: false };
+const foldReqs = [];
+const fold = http.createServer((req, res) => {
+  let b = ""; req.on("data", (d) => (b += d)); req.on("end", () => {
+    foldReqs.push(`${req.method} ${req.url}`);
+    res.setHeader("Content-Type", "application/json");
+    if (req.method === "PATCH") Object.assign(txn, JSON.parse(b));
+    res.end(JSON.stringify({ data: txn }));
+  });
+});
+await new Promise((r) => fold.listen(0, "127.0.0.1", r));
+const PORT = 3900 + Math.floor(Math.random() * 90);
+
+let proc;
+const start = async () => {
+  proc = spawn(process.execPath, [path.resolve(here, "..", "build", "index.js")], {
+    env: { ...process.env, MCP_TRANSPORT: "http", PORT: String(PORT), TURSO_DATABASE_URL: `file:${dbFile}`, TURSO_AUTH_TOKEN: "x",
+      MCP_SHARED_PASSWORD: "pw", PUBLIC_BASE_URL: `http://127.0.0.1:${PORT}`, UNFOLD_API_BASE: `http://127.0.0.1:${fold.address().port}`,
+      DENO_DEPLOY: "" },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let err = ""; proc.stderr.on("data", (d) => (err += d));
+  for (let i = 0; i < 50; i++) {
+    try { if ((await fetch(`http://127.0.0.1:${PORT}/healthz`)).ok) return; } catch {}
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error("server did not start: " + err);
+};
+const stop = () => new Promise((r) => { proc.once("exit", r); proc.kill(); });
+
+const rpc = async (method, params, id = 1, extra = {}) => {
+  const res = await fetch(`http://127.0.0.1:${PORT}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: "Bearer mcp-token", ...extra },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  });
+  const t = await res.text();
+  const data = t.startsWith("event:") ? JSON.parse(t.split("\n").find((l) => l.startsWith("data:")).slice(5)) : JSON.parse(t);
+  return { status: res.status, data, headers: res.headers };
+};
+const callTool = (name, args, extra) => rpc("tools/call", { name, arguments: args }, 2, extra);
+
+let passed = 0;
+const check = (n, f) => { f(); passed++; console.log("  ok -", n); };
+try {
+  await start();
+  const init = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+  check("initialize works and issues NO session id", () => { assert.equal(init.status, 200); assert.equal(init.headers.get("mcp-session-id"), null); });
+
+  const list = await rpc("tools/list", {});
+  check("tools/list works with no initialize/session", () => assert.ok(list.data.result.tools.some((t) => t.name === "bookmark_transaction")));
+
+  const pv = await callTool("bookmark_transaction", { transactionId: TXN });
+  check("preview works over HTTP", () => assert.match(pv.data.result.content[0].text, /PREVIEW ONLY/));
+  check("preview made no Fold write", () => assert.ok(!foldReqs.some((r) => r.startsWith("PATCH"))));
+
+  // The failure seen on Deno: client keeps a stale session id across a server restart.
+  await stop(); await start();
+  const stale = await callTool("bookmark_transaction", { transactionId: TXN, confirm: true }, { "mcp-session-id": "id-from-before-restart" });
+  check("after a server restart, a call with a stale session id still works", () => {
+    assert.equal(stale.status, 200);
+    assert.match(stale.data.result.content[0].text, /^Done/);
+  });
+  check("write reached Fold exactly once", () => assert.equal(foldReqs.filter((r) => r.startsWith("PATCH")).length, 1));
+
+  const noAuth = await fetch(`http://127.0.0.1:${PORT}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  check("requests without a valid token are still rejected", () => assert.equal(noAuth.status, 401));
+  console.log(`\nALL ${passed} CHECKS PASSED`);
+} finally {
+  try { await stop(); } catch {}
+  fold.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
