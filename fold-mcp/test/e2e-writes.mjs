@@ -80,7 +80,7 @@ const check = (name, fn) => { fn(); passed++; console.log("  ok -", name); };
 
 try {
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  check("all 7 new tools registered", () => ["bookmark_transaction", "set_transaction_note", "set_cash_flow_exclusion", "list_fold_categories", "find_uncategorized_transactions", "set_transaction_category", "set_transaction_merchant"].forEach((t) => assert.ok(tools.includes(t))));
+  check("all new tools registered", () => ["bookmark_transaction", "set_transaction_note", "set_cash_flow_exclusion", "list_fold_categories", "find_uncategorized_transactions", "get_merchant_category_map", "set_transaction_category", "set_transaction_merchant"].forEach((t) => assert.ok(tools.includes(t))));
 
   // ── bookmark: preview then confirm ───────────────────────────────────────
   const preview = await call("bookmark_transaction", {});

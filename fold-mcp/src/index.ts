@@ -547,6 +547,20 @@ const SET_TRANSACTION_MERCHANT_TOOL: Tool = {
   }
 };
 
+const GET_MERCHANT_CATEGORY_MAP_TOOL: Tool = {
+  name: "get_merchant_category_map",
+  description: "Show, for every merchant in the user's synced history, which Fold categories they have actually used for it, with counts and a confidence level (high / medium / low-data / CONFLICT), plus how many still-uncategorised transactions each merchant has. Read-only. Use it to review the merchant→category rules together with the user BEFORE bulk-tagging; merchants marked CONFLICT should be asked about, not auto-tagged. Uses the synced local copy — run sync_fold_data first if it may be stale.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      view:  { type: "string", enum: ["rules", "conflicts", "all"], description: "rules (default) = merchants that have a clear usual category AND uncategorised transactions waiting; conflicts = merchants used with several categories; all = everything." },
+      query: { type: "string", description: "Only merchants whose name contains this text." },
+      type:  { type: "string", enum: ["OUTGOING", "INCOMING"], description: "Only spending or only income." },
+      limit: { type: "number", description: "How many merchants to show (max 60). Default 25.", default: 25 }
+    }
+  }
+};
+
 const CHECK_FOR_UPDATES_TOOL: Tool = {
   name: "check_for_updates",
   description: "Check if a newer version of fold-mcp is available on GitHub. Fetches from remote and reports how many commits behind you are, with the exact command to update.",
@@ -861,7 +875,7 @@ for (const tool of [
   GET_RECURRING_MERCHANTS_TOOL, COMPARE_PERIODS_TOOL, GET_SPENDING_FORECAST_TOOL,
   GET_ACCOUNT_BREAKDOWN_TOOL, GET_DAY_OF_WEEK_PATTERNS_TOOL, FULL_TEXT_SEARCH_TOOL,
   BOOKMARK_TRANSACTION_TOOL, SET_TRANSACTION_NOTE_TOOL, SET_CASH_FLOW_EXCLUSION_TOOL,
-  LIST_FOLD_CATEGORIES_TOOL, FIND_UNCATEGORIZED_TOOL, SET_TRANSACTION_CATEGORY_TOOL, SET_TRANSACTION_MERCHANT_TOOL,
+  LIST_FOLD_CATEGORIES_TOOL, FIND_UNCATEGORIZED_TOOL, GET_MERCHANT_CATEGORY_MAP_TOOL, SET_TRANSACTION_CATEGORY_TOOL, SET_TRANSACTION_MERCHANT_TOOL,
   EXPORT_TRANSACTIONS_CSV_TOOL, GET_SAVINGS_RATE_TOOL,
   GET_INVESTMENTS_SUMMARY_TOOL, GET_MUTUAL_FUNDS_TOOL, GET_STOCK_HOLDINGS_TOOL,
   GET_EPF_BALANCE_TOOL, GET_EPF_HISTORY_TOOL, GET_NPS_ACCOUNTS_TOOL, GET_PPF_ACCOUNTS_TOOL,
@@ -908,6 +922,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     SET_CASH_FLOW_EXCLUSION_TOOL,
     LIST_FOLD_CATEGORIES_TOOL,
     FIND_UNCATEGORIZED_TOOL,
+    GET_MERCHANT_CATEGORY_MAP_TOOL,
     SET_TRANSACTION_CATEGORY_TOOL,
     SET_TRANSACTION_MERCHANT_TOOL,
     GET_WEEKLY_DIGEST_TOOL,
@@ -1427,6 +1442,78 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const sugText = sug ? ` | suggestion: ${describeCategory(sug.cat)} (used ${sug.c}× for this merchant)` : "";
         text += `${(r.timestamp as string).slice(0, 10)} | ${sign}${fmtAmount(r.amount)} | ${name}${sugText} [ID: ${r.uuid}]\n`;
       }
+      return { content: [{ type: "text", text }] };
+    }
+
+    // ── get_merchant_category_map (read-only) ───────────────────────────────
+    if (request.params.name === "get_merchant_category_map") {
+      const a = request.params.arguments ?? {};
+      const view = a.view === "conflicts" || a.view === "all" ? (a.view as string) : "rules";
+      const q = String(a.query ?? "").trim().toLowerCase();
+      const type = a.type === "OUTGOING" || a.type === "INCOMING" ? (a.type as string) : null;
+      const limit = Math.max(1, Math.min(Number(a.limit ?? 25), 60));
+      const miscIds = new Set(FOLD_CATEGORIES.filter((c) => c.name === "Misc.").map((c) => c.id));
+      const catExpr = "COALESCE(NULLIF(category_id, ''), NULLIF(category, ''))";
+
+      const rows = await runQuery<any>(
+        `SELECT merchant, ${catExpr} AS cat, COUNT(*) AS c, SUM(amount) AS amt
+         FROM transactions WHERE merchant IS NOT NULL AND TRIM(merchant) != '' ${type ? "AND type = ?" : ""}
+         GROUP BY merchant, ${catExpr}`,
+        type ? [type] : []
+      );
+
+      interface M { name: string; nameCount: number; cats: Map<string, number>; done: number; todo: number; todoAmt: number }
+      const byKey = new Map<string, M>();
+      for (const r of rows) {
+        const key = String(r.merchant).trim().toLowerCase();
+        if (q && !key.includes(q)) continue;
+        let m = byKey.get(key);
+        if (!m) { m = { name: String(r.merchant).trim(), nameCount: 0, cats: new Map(), done: 0, todo: 0, todoAmt: 0 }; byKey.set(key, m); }
+        if (r.c > m.nameCount) { m.name = String(r.merchant).trim(); m.nameCount = r.c; }
+        if (!r.cat || miscIds.has(r.cat)) { m.todo += r.c; m.todoAmt += r.amt ?? 0; }
+        else { m.cats.set(r.cat, (m.cats.get(r.cat) ?? 0) + r.c); m.done += r.c; }
+      }
+
+      type Verdict = "high" | "medium" | "low-data" | "CONFLICT" | "no-history";
+      const judged = [...byKey.values()].map((m) => {
+        const sorted = [...m.cats.entries()].sort((x, y) => y[1] - x[1]);
+        const top = sorted[0];
+        const share = top ? top[1] / m.done : 0;
+        let verdict: Verdict;
+        if (!top) verdict = "no-history";
+        else if (sorted.length > 1 && share < 0.7) verdict = "CONFLICT";
+        else if (m.done < 3) verdict = "low-data";
+        else verdict = share >= 0.9 ? "high" : "medium";
+        return { m, sorted, top, share, verdict };
+      });
+
+      const counts = { high: 0, medium: 0, "low-data": 0, CONFLICT: 0, "no-history": 0 } as Record<Verdict, number>;
+      let fixable = 0, fixableAmt = 0;
+      for (const j of judged) {
+        counts[j.verdict]++;
+        if ((j.verdict === "high" || j.verdict === "medium") && j.m.todo) { fixable += j.m.todo; fixableAmt += j.m.todoAmt; }
+      }
+      if (!judged.length) return { content: [{ type: "text", text: "No merchants found. (Run sync_fold_data if you expect data.)" }] };
+
+      let shown = judged.filter((j) =>
+        view === "all" ? true :
+        view === "conflicts" ? j.verdict === "CONFLICT" :
+        (j.verdict === "high" || j.verdict === "medium") && j.m.todo > 0);
+      shown.sort((x, y) => (y.m.todoAmt - x.m.todoAmt) || (y.m.done - x.m.done));
+      const total = shown.length;
+      shown = shown.slice(0, limit);
+
+      let text = `Merchant → category map from your synced history (${judged.length} merchants):\n` +
+        `• ${counts.high} high-confidence, ${counts.medium} medium, ${counts["low-data"]} with too little data (<3 categorised), ${counts.CONFLICT} CONFLICTS, ${counts["no-history"]} never categorised.\n` +
+        `• Applying the high/medium rules would cover ${fixable} uncategorised transaction${fixable === 1 ? "" : "s"} (${fmtAmount(fixableAmt)}).\n` +
+        `Showing view="${view}": ${shown.length} of ${total}.\n\n`;
+      for (const j of shown) {
+        const dist = j.sorted.slice(0, 3).map(([id, n]) => `${describeCategory(id)} ×${n}`).join("; ");
+        text += `${truncate(cleanMerchant(j.m.name), 36)} — ${j.verdict}` +
+          (j.top ? `: ${dist}${j.sorted.length > 3 ? "; …" : ""} (${Math.round(j.share * 100)}% ${describeCategory(j.top[0])})` : "") +
+          (j.m.todo ? ` | uncategorised: ${j.m.todo} (${fmtAmount(j.m.todoAmt)})` : "") + "\n";
+      }
+      if (view === "rules") text += `\nNext: review these with the user; ask about CONFLICT merchants (view="conflicts"); then apply with set_transaction_category.`;
       return { content: [{ type: "text", text }] };
     }
 

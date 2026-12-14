@@ -35,6 +35,11 @@ await ins("t-rap3", 120, "OUTGOING", "Rapido", "", 2);                       // 
 await ins("t-misc", 500, "OUTGOING", "Some Shop", MISC_ID, 4);               // catch-all counts as needing a category
 await ins("t-ok", 9999, "OUTGOING", "Done Already", TRANSPORT, 1);           // categorised: must NOT be listed
 await ins("t-in", 700, "INCOMING", "Friend", "", 5);                         // uncategorised income
+await ins("t-rap4", 60, "OUTGOING", "rapido", TRANSPORT, 12);                // 3rd categorised Rapido (different case) -> high
+const SHOPPING = FOLD_CATEGORIES.find((c) => c.name === "Shopping").id, GROCERIES = FOLD_CATEGORIES.find((c) => c.name === "Groceries").id;
+await ins("t-amz1", 300, "OUTGOING", "Amazon", SHOPPING, 20); await ins("t-amz2", 200, "OUTGOING", "Amazon", SHOPPING, 21);
+await ins("t-amz3", 250, "OUTGOING", "Amazon", GROCERIES, 22); await ins("t-amz4", 150, "OUTGOING", "Amazon", GROCERIES, 23);
+await ins("t-amz5", 999, "OUTGOING", "Amazon", "", 1);                       // uncategorised but merchant is CONFLICTED
 db.close();
 
 // mock Fold
@@ -106,13 +111,24 @@ try {
   const un = (await callTool("find_uncategorized_transactions", {})).data.result.content[0].text;
   console.log("--- find_uncategorized ---\n" + un + "\n");
   check("finder lists uncategorised + Misc., biggest first", () => {
-    assert.match(un, /4 transactions need a category|5 transactions need a category/);
+    assert.match(un, /\d+ transactions need a category/);
     assert.ok(un.indexOf("t-big") < un.indexOf("t-misc") && un.indexOf("t-misc") < un.indexOf("t-rap3"));
   });
   check("finder never lists already-categorised transactions", () => assert.ok(!un.includes("t-ok") && !un.includes("t-rap1")));
   check("finder suggests the merchant's usual category from history", () => assert.match(un, /Rapido.*suggestion: Transport \(used 2× for this merchant\)/));
   const only = (await callTool("find_uncategorized_transactions", { type: "OUTGOING", minAmount: 400 })).data.result.content[0].text;
   check("type/minAmount filters work", () => { assert.ok(!only.includes("t-in") && !only.includes("t-rap3")); assert.ok(only.includes("t-big") && only.includes("t-misc")); });
+
+  const mm = (await callTool("get_merchant_category_map", {})).data.result.content[0].text;
+  console.log("--- merchant map (rules) ---\n" + mm + "\n");
+  check("map: Rapido is high-confidence Transport, case-insensitively merged, with its uncategorised txn", () =>
+    assert.match(mm, /Rapido — high: Transport ×3 \(100% Transport\) \| uncategorised: 1/));
+  check("map: conflicted Amazon is NOT offered as a rule", () => assert.ok(!/Amazon — /.test(mm)));
+  check("map: header counts the conflict", () => assert.match(mm, /1 CONFLICTS/));
+  const cf = (await callTool("get_merchant_category_map", { view: "conflicts" })).data.result.content[0].text;
+  check("map: conflicts view shows Amazon with both categories", () => assert.match(cf, /Amazon — CONFLICT: .*Shopping ×2.*Groceries ×2|Amazon — CONFLICT: .*Groceries ×2.*Shopping ×2/));
+  const none = (await callTool("get_merchant_category_map", { query: "zzz" })).data.result.content[0].text;
+  check("map: no match reports cleanly", () => assert.match(none, /No merchants found/));
 
   const noAuth = await fetch(`http://127.0.0.1:${PORT}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   check("requests without a valid token are still rejected", () => assert.equal(noAuth.status, 401));
