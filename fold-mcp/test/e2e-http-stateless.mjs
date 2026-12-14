@@ -27,6 +27,9 @@ const ins = (uuid, amount, type, merchant, catId, daysAgo) => db.execute({
   sql: `INSERT INTO transactions (fold_account_id, uuid, amount, timestamp, type, merchant, narration, category, category_id) VALUES ('acc-1', ?, ?, ?, ?, ?, ?, ?, ?)`,
   args: [uuid, amount, new Date(Date.now() - daysAgo * 864e5).toISOString(), type, merchant, `CARD/${merchant}`, catId, catId] });
 const { FOLD_CATEGORIES } = await import("../build/foldCategories.js");
+const insSub = (uuid, amount, type, merchant, catId, sub, daysAgo) => db.execute({
+  sql: `INSERT INTO transactions (fold_account_id, uuid, amount, timestamp, type, merchant, narration, category, category_id, subcategory) VALUES ('acc-1', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  args: [uuid, amount, new Date(Date.now() - daysAgo * 864e5).toISOString(), type, merchant, `CARD/${merchant}`, catId, catId, sub] });
 const MISC_ID = FOLD_CATEGORIES.find((c) => c.name === "Misc.").id;
 await ins("t-big", 4000, "OUTGOING", "BIG TREE ENTERTAIN", "", 3);          // uncategorised, biggest
 await ins("t-rap1", 90, "OUTGOING", "Rapido", TRANSPORT, 10);                // categorised history for Rapido
@@ -39,6 +42,11 @@ await ins("t-rap4", 60, "OUTGOING", "rapido", TRANSPORT, 12);                // 
 const SHOPPING = FOLD_CATEGORIES.find((c) => c.name === "Shopping").id, GROCERIES = FOLD_CATEGORIES.find((c) => c.name === "Groceries").id;
 await ins("t-amz1", 300, "OUTGOING", "Amazon", SHOPPING, 20); await ins("t-amz2", 200, "OUTGOING", "Amazon", SHOPPING, 21);
 await ins("t-amz3", 250, "OUTGOING", "Amazon", GROCERIES, 22); await ins("t-amz4", 150, "OUTGOING", "Amazon", GROCERIES, 23);
+const BILL = FOLD_CATEGORIES.find((c) => c.name === "Bill").id, EARN = FOLD_CATEGORIES.find((c) => c.name === "Earnings").id;
+for (let i = 0; i < 3; i++) await insSub("t-jio" + i, 300, "OUTGOING", "Jio", BILL, "phone", 30 + i);       // icon text "phone" -> Bill / Phone
+await ins("t-jio-todo", 299, "OUTGOING", "Jio", "", 6);
+for (let i = 0; i < 4; i++) await insSub("t-fr" + i, 100, "INCOMING", "Pal", EARN, "salary", 40 + i);   // incoming history
+await ins("t-pal-out", 500, "OUTGOING", "Pal", "", 7);                                                  // outgoing: must NOT learn Earnings
 await ins("t-amz5", 999, "OUTGOING", "Amazon", "", 1);                       // uncategorised but merchant is CONFLICTED
 db.close();
 
@@ -115,7 +123,7 @@ try {
     assert.ok(un.indexOf("t-big") < un.indexOf("t-misc") && un.indexOf("t-misc") < un.indexOf("t-rap3"));
   });
   check("finder never lists already-categorised transactions", () => assert.ok(!un.includes("t-ok") && !un.includes("t-rap1")));
-  check("finder suggests the merchant's usual category from history", () => assert.match(un, /Rapido.*suggestion: Transport \(used 2× for this merchant\)/));
+  check("finder suggests the merchant's usual category from history", () => assert.match(un, /Rapido.*suggestion: Transport \(subcategory unknown — ask\) \(used 2× for this merchant, same direction\)/));
   const only = (await callTool("find_uncategorized_transactions", { type: "OUTGOING", minAmount: 400 })).data.result.content[0].text;
   check("type/minAmount filters work", () => { assert.ok(!only.includes("t-in") && !only.includes("t-rap3")); assert.ok(only.includes("t-big") && only.includes("t-misc")); });
 
@@ -129,6 +137,17 @@ try {
   check("map: conflicts view shows Amazon with both categories", () => assert.match(cf, /Amazon — CONFLICT: .*Shopping ×2.*Groceries ×2|Amazon — CONFLICT: .*Groceries ×2.*Shopping ×2/));
   const none = (await callTool("get_merchant_category_map", { query: "zzz" })).data.result.content[0].text;
   check("map: no match reports cleanly", () => assert.match(none, /No merchants found/));
+
+  const mm2 = (await callTool("get_merchant_category_map", { query: "jio" })).data.result.content[0].text;
+  check("map: subcategory text resolves -> READY → Bill / Phone", () => assert.match(mm2, /Jio — high.*READY → Bill \/ Phone/));
+  const pal = (await callTool("get_merchant_category_map", { query: "pal", view: "all" })).data.result.content[0].text;
+  check("map: incoming history does not become a rule for outgoing payments", () => {
+    assert.ok(!/OUTGOING \| READY/.test(pal) || !/Pal.*OUTGOING.*READY/.test(pal));
+    assert.match(pal, /Pal — no-history.*OUTGOING/);
+  });
+  const un2 = (await callTool("find_uncategorized_transactions", { type: "OUTGOING" })).data.result.content[0].text;
+  check("finder: Jio suggestion carries the subcategory", () => assert.match(un2, /Jio.*suggestion: Bill \/ Phone/));
+  check("finder: outgoing Pal gets no Earnings suggestion", () => assert.ok(!/Pal.*suggestion/.test(un2)));
 
   const noAuth = await fetch(`http://127.0.0.1:${PORT}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   check("requests without a valid token are still rejected", () => assert.equal(noAuth.status, 401));

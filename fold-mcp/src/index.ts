@@ -1425,21 +1425,41 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       // Past behaviour per merchant: the category most often used for it when it WAS categorised.
       const hist = await runQuery<any>(
-        `SELECT merchant, ${catExpr} AS cat, COUNT(*) AS c FROM transactions
+        `SELECT merchant, type, ${catExpr} AS cat, subcategory AS sub, COUNT(*) AS c FROM transactions
          WHERE merchant IS NOT NULL AND merchant != '' AND ${catExpr} IS NOT NULL AND ${catExpr} NOT IN (${miscList})
-         GROUP BY merchant, ${catExpr}`, miscIds);
-      const best = new Map<string, { cat: string; c: number }>();
+         GROUP BY merchant, type, ${catExpr}, subcategory`, miscIds);
+      // Per merchant AND direction; categories that can't apply to that direction are ignored.
+      const catOf = new Map(FOLD_CATEGORIES.map((c) => [c.id, c]));
+      const nrm = (x: string) => x.toLowerCase().replace(/[_\-\s]+/g, " ").trim();
+      const tally = new Map<string, Map<string, { c: number; subs: Map<string, number> }>>();
       for (const h of hist) {
-        const cur = best.get(h.merchant);
-        if (!cur || h.c > cur.c) best.set(h.merchant, { cat: h.cat, c: h.c });
+        const cat = catOf.get(h.cat);
+        if (cat && h.type && !cat.types.includes(h.type) && !cat.types.includes("BOTH")) continue;
+        const k = h.merchant + "|" + (h.type ?? "");
+        const per = tally.get(k) ?? new Map();
+        const e = per.get(h.cat) ?? { c: 0, subs: new Map<string, number>() };
+        e.c += h.c; e.subs.set(h.sub ?? "", (e.subs.get(h.sub ?? "") ?? 0) + h.c);
+        per.set(h.cat, e); tally.set(k, per);
+      }
+      const best = new Map<string, { cat: string; c: number; sub: string | null }>();
+      for (const [k, per] of tally) {
+        const [cat, e] = [...per.entries()].sort((x, y) => y[1].c - x[1].c)[0];
+        const c = catOf.get(cat);
+        let sub: string | null = null;
+        if (c?.subcategories.length === 1) sub = c.subcategories[0].id;
+        else if (c) for (const [txt] of [...e.subs.entries()].sort((x, y) => y[1] - x[1])) {
+          const m = c.subcategories.filter((x) => nrm(x.name) === nrm(txt));
+          if (txt && m.length === 1) { sub = m[0].id; break; }
+        }
+        best.set(k, { cat, c: e.c, sub });
       }
 
       let text = `${n} transaction${n === 1 ? "" : "s"} need a category (${fmtAmount(total)} total) between ${startDate} and ${endDate}. Showing the biggest ${rows.length}:\n\n`;
       for (const r of rows) {
         const sign = r.type === "INCOMING" ? "+" : "-";
         const name = truncate(cleanMerchant(r.merchant || r.narration || "Unknown"), 40);
-        const sug = r.merchant ? best.get(r.merchant) : undefined;
-        const sugText = sug ? ` | suggestion: ${describeCategory(sug.cat)} (used ${sug.c}× for this merchant)` : "";
+        const sug = r.merchant ? best.get(r.merchant + "|" + (r.type ?? "")) : undefined;
+        const sugText = sug ? ` | suggestion: ${describeCategory(sug.cat, sug.sub)}${sug.sub ? "" : " (subcategory unknown — ask)"} (used ${sug.c}× for this merchant, same direction)` : "";
         text += `${(r.timestamp as string).slice(0, 10)} | ${sign}${fmtAmount(r.amount)} | ${name}${sugText} [ID: ${r.uuid}]\n`;
       }
       return { content: [{ type: "text", text }] };
@@ -1456,22 +1476,41 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const catExpr = "COALESCE(NULLIF(category_id, ''), NULLIF(category, ''))";
 
       const rows = await runQuery<any>(
-        `SELECT merchant, ${catExpr} AS cat, COUNT(*) AS c, SUM(amount) AS amt
+        `SELECT merchant, type, ${catExpr} AS cat, subcategory AS sub, COUNT(*) AS c, SUM(amount) AS amt
          FROM transactions WHERE merchant IS NOT NULL AND TRIM(merchant) != '' ${type ? "AND type = ?" : ""}
-         GROUP BY merchant, ${catExpr}`,
+         GROUP BY merchant, type, ${catExpr}, subcategory`,
         type ? [type] : []
       );
 
-      interface M { name: string; nameCount: number; cats: Map<string, number>; done: number; todo: number; todoAmt: number }
+      const catById = new Map(FOLD_CATEGORIES.map((c) => [c.id, c]));
+      const nrm = (x: string) => x.toLowerCase().replace(/[_\-\s]+/g, " ").trim();
+      // The synced copy stores the subcategory as a name/icon text, not an id, so map it back to the taxonomy.
+      const resolveSub = (catId: string, text: string | null) => {
+        const c = catById.get(catId);
+        if (!c) return null;
+        if (c.subcategories.length === 1) return c.subcategories[0];
+        if (!text) return null;
+        const t = nrm(text);
+        const hit = c.subcategories.filter((x) => nrm(x.name) === t);
+        return hit.length === 1 ? hit[0] : null;
+      };
+
+      // Rules are per merchant AND direction: money you sent never learns from money you received.
+      interface M { name: string; type: string; nameCount: number; cats: Map<string, number>; subs: Map<string, Map<string, number>>; done: number; todo: number; todoAmt: number; mismatched: number }
       const byKey = new Map<string, M>();
       for (const r of rows) {
-        const key = String(r.merchant).trim().toLowerCase();
-        if (q && !key.includes(q)) continue;
+        const key = String(r.merchant).trim().toLowerCase() + "|" + (r.type ?? "");
+        if (q && !key.split("|")[0].includes(q)) continue;
         let m = byKey.get(key);
-        if (!m) { m = { name: String(r.merchant).trim(), nameCount: 0, cats: new Map(), done: 0, todo: 0, todoAmt: 0 }; byKey.set(key, m); }
+        if (!m) { m = { name: String(r.merchant).trim(), type: r.type ?? "", nameCount: 0, cats: new Map(), subs: new Map(), done: 0, todo: 0, todoAmt: 0, mismatched: 0 }; byKey.set(key, m); }
         if (r.c > m.nameCount) { m.name = String(r.merchant).trim(); m.nameCount = r.c; }
-        if (!r.cat || miscIds.has(r.cat)) { m.todo += r.c; m.todoAmt += r.amt ?? 0; }
-        else { m.cats.set(r.cat, (m.cats.get(r.cat) ?? 0) + r.c); m.done += r.c; }
+        if (!r.cat || miscIds.has(r.cat)) { m.todo += r.c; m.todoAmt += r.amt ?? 0; continue; }
+        const cat = catById.get(r.cat);
+        if (cat && m.type && !cat.types.includes(m.type) && !cat.types.includes("BOTH")) { m.mismatched += r.c; continue; }
+        m.cats.set(r.cat, (m.cats.get(r.cat) ?? 0) + r.c); m.done += r.c;
+        const sk = r.sub ? String(r.sub) : "";
+        const sm = m.subs.get(r.cat) ?? new Map<string, number>();
+        sm.set(sk, (sm.get(sk) ?? 0) + r.c); m.subs.set(r.cat, sm);
       }
 
       type Verdict = "high" | "medium" | "low-data" | "CONFLICT" | "no-history";
@@ -1484,14 +1523,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         else if (sorted.length > 1 && share < 0.7) verdict = "CONFLICT";
         else if (m.done < 3) verdict = "low-data";
         else verdict = share >= 0.9 ? "high" : "medium";
-        return { m, sorted, top, share, verdict };
+        let sub: { id: string; name: string } | null = null;
+        if (top) {
+          const sm = [...(m.subs.get(top[0])?.entries() ?? [])].sort((x, y) => y[1] - x[1]);
+          for (const [txt] of sm) { sub = resolveSub(top[0], txt || null); if (sub) break; }
+          if (!sub) sub = resolveSub(top[0], null);
+        }
+        const ready = !!top && !!sub && (verdict === "high" || verdict === "medium");
+        return { m, sorted, top, share, verdict, sub, ready };
       });
 
       const counts = { high: 0, medium: 0, "low-data": 0, CONFLICT: 0, "no-history": 0 } as Record<Verdict, number>;
-      let fixable = 0, fixableAmt = 0;
+      let fixable = 0, fixableAmt = 0, needSub = 0;
       for (const j of judged) {
         counts[j.verdict]++;
-        if ((j.verdict === "high" || j.verdict === "medium") && j.m.todo) { fixable += j.m.todo; fixableAmt += j.m.todoAmt; }
+        if (j.ready && j.m.todo) { fixable += j.m.todo; fixableAmt += j.m.todoAmt; }
+        else if ((j.verdict === "high" || j.verdict === "medium") && j.m.todo) { needSub += j.m.todo; }
       }
       if (!judged.length) return { content: [{ type: "text", text: "No merchants found. (Run sync_fold_data if you expect data.)" }] };
 
@@ -1505,13 +1552,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       let text = `Merchant → category map from your synced history (${judged.length} merchants):\n` +
         `• ${counts.high} high-confidence, ${counts.medium} medium, ${counts["low-data"]} with too little data (<3 categorised), ${counts.CONFLICT} CONFLICTS, ${counts["no-history"]} never categorised.\n` +
-        `• Applying the high/medium rules would cover ${fixable} uncategorised transaction${fixable === 1 ? "" : "s"} (${fmtAmount(fixableAmt)}).\n` +
+        `• READY rules (category AND subcategory known, same direction) cover ${fixable} uncategorised transaction${fixable === 1 ? "" : "s"} (${fmtAmount(fixableAmt)}). ${needSub} more are high/medium but the subcategory is unknown — ask the user.\n` +
+        `• Rules are per merchant and per direction (money out vs money in); categories that don't fit a transaction's direction are ignored.\n` +
         `Showing view="${view}": ${shown.length} of ${total}.\n\n`;
       for (const j of shown) {
         const dist = j.sorted.slice(0, 3).map(([id, n]) => `${describeCategory(id)} ×${n}`).join("; ");
         text += `${truncate(cleanMerchant(j.m.name), 36)} — ${j.verdict}` +
           (j.top ? `: ${dist}${j.sorted.length > 3 ? "; …" : ""} (${Math.round(j.share * 100)}% ${describeCategory(j.top[0])})` : "") +
-          (j.m.todo ? ` | uncategorised: ${j.m.todo} (${fmtAmount(j.m.todoAmt)})` : "") + "\n";
+          (j.m.todo ? ` | uncategorised: ${j.m.todo} (${fmtAmount(j.m.todoAmt)})` : "") +
+          ` | ${j.m.type || "?"}` +
+          (j.top ? (j.ready ? ` | READY → ${describeCategory(j.top[0], j.sub!.id)}` :
+            (j.verdict === "high" || j.verdict === "medium") ? ` | needs subcategory: ${(catById.get(j.top[0])?.subcategories ?? []).map((x) => x.name).join(", ")}` : "") : "") +
+          (j.m.mismatched ? ` | ignored ${j.m.mismatched} wrong-direction` : "") + "\n";
       }
       if (view === "rules") text += `\nNext: review these with the user; ask about CONFLICT merchants (view="conflicts"); then apply with set_transaction_category.`;
       return { content: [{ type: "text", text }] };
