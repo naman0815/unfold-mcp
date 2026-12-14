@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"time"
 
@@ -14,8 +15,17 @@ var (
 	Client = &http.Client{Timeout: 60 * time.Second}
 )
 
+// BaseURL returns the API root. UNFOLD_API_BASE overrides it so tests and dry
+// runs can point the client at a local mock instead of the real Fold API.
+func BaseURL() string {
+	if b := os.Getenv("UNFOLD_API_BASE"); b != "" {
+		return b
+	}
+	return "https://api.fold.money/api"
+}
+
 func Url(route string) string {
-	u, _ := url.Parse("https://api.fold.money/api")
+	u, _ := url.Parse(BaseURL())
 	u.Path = path.Join(u.Path, route)
 	return u.String()
 }

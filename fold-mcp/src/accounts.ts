@@ -396,3 +396,42 @@ export async function getInvestments(accountId: string): Promise<InvestmentsData
     }
   });
 }
+
+// ─── Writes ───────────────────────────────────────────────────────────────────
+export interface BookmarkResult {
+  dry_run: boolean;
+  target_is_bookmarked: boolean;
+  before: { uuid: string; amount: number; type: string; narration: string; is_bookmarked: boolean };
+  after?: { is_bookmarked: boolean };
+}
+
+/**
+ * Bookmarks (or un-bookmarks) one transaction in Fold via the CLI's `bookmark` command.
+ * With dryRun it only fetches current state — nothing is written to the Fold account.
+ */
+export async function bookmarkTransaction(
+  accountId: string,
+  transactionId: string,
+  bookmarked: boolean,
+  dryRun: boolean
+): Promise<BookmarkResult> {
+  // The id ends up as a CLI argument and a URL path segment — only allow a UUID.
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(transactionId)) {
+    throw new Error("transactionId must be a Fold transaction UUID (the [ID: …] shown in transaction listings).");
+  }
+  const flags = [...(bookmarked ? [] : ["--off"]), ...(dryRun ? ["--dry-run"] : [])];
+
+  const run = async (extra: string[]) => {
+    const { code, stdout, stderr } = await runCli(["bookmark", transactionId, ...flags, ...extra], 60_000);
+    if (code !== 0) throw new Error(`Bookmark failed: ${scrubSecrets(stderr.trim()) || "unknown error"}`);
+    try {
+      // The CLI also prints debug logs to stderr only; stdout is exactly one JSON line.
+      return JSON.parse(stdout.trim().split("\n").pop() ?? "") as BookmarkResult;
+    } catch {
+      throw new Error(`Failed to parse bookmark output: ${stdout.slice(0, 200)}`);
+    }
+  };
+
+  if (backend !== "turso") return run([]);
+  return withTempConfig(accountId, (tmpConfigPath) => run(["--config", tmpConfigPath]));
+}

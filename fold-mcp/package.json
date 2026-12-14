@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "start": "node build/index.js"
+    "start": "node build/index.js",
+    "test:e2e": "tsc && node test/e2e-bookmark.mjs"
   },
   "dependencies": {
     "@libsql/client": "^0.14.0",

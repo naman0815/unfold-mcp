@@ -435,6 +435,20 @@ const GET_SPENDING_BY_MODE_TOOL: Tool = {
   }
 };
 
+const BOOKMARK_TRANSACTION_TOOL: Tool = {
+  name: "bookmark_transaction",
+  description: "WRITE TOOL — changes your real Fold account. Bookmark (or un-bookmark) one transaction. Safe by default: without confirm=true it only previews the change (nothing is written). Show the preview to the user and only call again with confirm=true after they agree.",
+  inputSchema: {
+    type: "object",
+    required: ["transactionId"],
+    properties: {
+      transactionId: { type: "string", description: "The transaction UUID (shown as [ID: …] in transaction listings)." },
+      bookmarked:    { type: "boolean", description: "true = add bookmark (default), false = remove it.", default: true },
+      confirm:       { type: "boolean", description: "Must be true to actually write to Fold. Omit/false = preview only.", default: false }
+    }
+  }
+};
+
 const CHECK_FOR_UPDATES_TOOL: Tool = {
   name: "check_for_updates",
   description: "Check if a newer version of fold-mcp is available on GitHub. Fetches from remote and reports how many commits behind you are, with the exact command to update.",
@@ -748,6 +762,7 @@ for (const tool of [
   GET_UNUSUAL_TRANSACTIONS_TOOL, GET_CATEGORY_BREAKDOWN_TOOL, GET_SPENDING_STREAK_TOOL,
   GET_RECURRING_MERCHANTS_TOOL, COMPARE_PERIODS_TOOL, GET_SPENDING_FORECAST_TOOL,
   GET_ACCOUNT_BREAKDOWN_TOOL, GET_DAY_OF_WEEK_PATTERNS_TOOL, FULL_TEXT_SEARCH_TOOL,
+  BOOKMARK_TRANSACTION_TOOL,
   EXPORT_TRANSACTIONS_CSV_TOOL, GET_SAVINGS_RATE_TOOL,
   GET_INVESTMENTS_SUMMARY_TOOL, GET_MUTUAL_FUNDS_TOOL, GET_STOCK_HOLDINGS_TOOL,
   GET_EPF_BALANCE_TOOL, GET_EPF_HISTORY_TOOL, GET_NPS_ACCOUNTS_TOOL, GET_PPF_ACCOUNTS_TOOL,
@@ -787,6 +802,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     GET_BALANCE_HISTORY_TOOL,
     GET_SPENDING_BY_MODE_TOOL,
     CHECK_FOR_UPDATES_TOOL,
+    BOOKMARK_TRANSACTION_TOOL,
     GET_WEEKLY_DIGEST_TOOL,
     GET_TAX_YEAR_REPORT_TOOL,
     GET_UNUSUAL_TRANSACTIONS_TOOL,
@@ -1239,6 +1255,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       });
 
       return { content: [{ type: "text", text }] };
+    }
+
+    // ── bookmark_transaction (WRITE) ────────────────────────────────────────
+    if (request.params.name === "bookmark_transaction") {
+      const transactionId = String(request.params.arguments?.transactionId ?? "");
+      const bookmarked = request.params.arguments?.bookmarked !== false;
+      const confirm = request.params.arguments?.confirm === true;
+
+      const r = await accounts.bookmarkTransaction(foldAccountId, transactionId, bookmarked, !confirm);
+      const desc = `${r.before.type === "INCOMING" ? "+" : "-"}${fmtAmount(r.before.amount)} | ${truncate(r.before.narration, 60)}`;
+
+      if (!confirm) {
+        const noop = r.before.is_bookmarked === bookmarked;
+        return { content: [{ type: "text", text:
+          `PREVIEW ONLY — nothing was changed.\n${desc}\n` +
+          (noop
+            ? `Already ${bookmarked ? "bookmarked" : "not bookmarked"}; no change needed.`
+            : `Would ${bookmarked ? "add a bookmark to" : "remove the bookmark from"} this transaction. Call again with confirm=true to apply.`) }] };
+      }
+      const now = r.after?.is_bookmarked;
+      return { content: [{ type: "text", text:
+        `${now === bookmarked ? "Done" : "WARNING: Fold did not report the expected state"}: ${desc}\n` +
+        `Bookmarked: ${r.before.is_bookmarked} → ${now}. (Local synced copy updates on your next sync_fold_data.)` }] };
     }
 
     // ── check_for_updates ───────────────────────────────────────────────────
