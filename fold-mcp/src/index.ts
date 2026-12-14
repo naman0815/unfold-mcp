@@ -20,6 +20,8 @@ import { runQuery, runQueryManual, runFtsQuery, rebuildFtsIfStale, withAccount, 
 import * as accounts from "./accounts.js";
 import { INVESTMENT_TOOL_NAMES, buildInvestmentsToolResult } from "./investments.js";
 import { checkForUpdates } from "./updateCheck.js";
+import { FOLD_CATEGORIES } from "./foldCategories.js";
+import { resolveCategory, describeCategory } from "./categoryResolve.js";
 import { config } from "./config.js";
 import { TursoOAuthProvider } from "./oauth/store.js";
 
@@ -479,6 +481,72 @@ const SET_CASH_FLOW_EXCLUSION_TOOL: Tool = {
   }
 };
 
+const LIST_FOLD_CATEGORIES_TOOL: Tool = {
+  name: "list_fold_categories",
+  description: "List Fold's real categories and subcategories (the only valid names for set_transaction_category). Read-only.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      type:  { type: "string", enum: ["OUTGOING", "INCOMING"], description: "Only categories usable for spending (OUTGOING) or income (INCOMING). Omit for all." },
+      query: { type: "string", description: "Only categories or subcategories containing this text, e.g. 'fuel'." }
+    }
+  }
+};
+
+const FIND_UNCATEGORIZED_TOOL: Tool = {
+  name: "find_uncategorized_transactions",
+  description: "Find transactions that still need a category (no category, or the catch-all 'Misc.'), biggest first, with a suggestion based on how the same merchant was categorised before. Uses the synced local copy — run sync_fold_data first if it may be stale. Read-only. Use this to interview the user about their spending, then apply answers with set_transaction_category.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      startDate: { type: "string", description: "Start date (YYYY-MM-DD). Defaults to 90 days ago." },
+      endDate:   { type: "string", description: "End date (YYYY-MM-DD). Defaults to today." },
+      type:      { type: "string", enum: ["OUTGOING", "INCOMING"], description: "Only spending or only income. Omit for both." },
+      minAmount: { type: "number", description: "Ignore transactions smaller than this amount (₹)." },
+      limit:     { type: "number", description: "How many to return (max 50). Default 15.", default: 15 }
+    }
+  }
+};
+
+const SET_TRANSACTION_CATEGORY_TOOL: Tool = {
+  name: "set_transaction_category",
+  description: `Set the category and subcategory of one or more transactions (up to 25 at once), using Fold's real category names (see list_fold_categories). ${WRITE_WARNING} All names are validated first; if any change is invalid, nothing is applied.`,
+  inputSchema: {
+    type: "object",
+    required: ["changes"],
+    properties: {
+      changes: {
+        type: "array", minItems: 1, maxItems: 25,
+        items: {
+          type: "object",
+          required: ["transactionId"],
+          properties: {
+            transactionId: { type: "string", description: "The transaction UUID (the [ID: …] in listings)." },
+            category:      { type: "string", description: "Fold category name, e.g. 'Transport'." },
+            subcategory:   { type: "string", description: "Fold subcategory name, e.g. 'Fuel'. Required unless the category has only one." }
+          }
+        }
+      },
+      confirm: { type: "boolean", description: "Must be true to actually write to Fold. Omit/false = preview only.", default: false }
+    }
+  }
+};
+
+const SET_TRANSACTION_MERCHANT_TOOL: Tool = {
+  name: "set_transaction_merchant",
+  description: `Change the merchant of one transaction to a merchant from Fold's directory. ${WRITE_WARNING} If the search text matches several merchants, the preview lists them; call again with merchantId to pick one.`,
+  inputSchema: {
+    type: "object",
+    required: ["transactionId", "merchant"],
+    properties: {
+      transactionId: { type: "string", description: "The transaction UUID (the [ID: …] in listings)." },
+      merchant:      { type: "string", description: "Merchant name to search for, e.g. 'Rapido'." },
+      merchantId:    { type: "string", description: "Merchant id from a previous preview, to pick between several matches." },
+      confirm:       { type: "boolean", description: "Must be true to actually write to Fold. Omit/false = preview only.", default: false }
+    }
+  }
+};
+
 const CHECK_FOR_UPDATES_TOOL: Tool = {
   name: "check_for_updates",
   description: "Check if a newer version of fold-mcp is available on GitHub. Fetches from remote and reports how many commits behind you are, with the exact command to update.",
@@ -793,6 +861,7 @@ for (const tool of [
   GET_RECURRING_MERCHANTS_TOOL, COMPARE_PERIODS_TOOL, GET_SPENDING_FORECAST_TOOL,
   GET_ACCOUNT_BREAKDOWN_TOOL, GET_DAY_OF_WEEK_PATTERNS_TOOL, FULL_TEXT_SEARCH_TOOL,
   BOOKMARK_TRANSACTION_TOOL, SET_TRANSACTION_NOTE_TOOL, SET_CASH_FLOW_EXCLUSION_TOOL,
+  LIST_FOLD_CATEGORIES_TOOL, FIND_UNCATEGORIZED_TOOL, SET_TRANSACTION_CATEGORY_TOOL, SET_TRANSACTION_MERCHANT_TOOL,
   EXPORT_TRANSACTIONS_CSV_TOOL, GET_SAVINGS_RATE_TOOL,
   GET_INVESTMENTS_SUMMARY_TOOL, GET_MUTUAL_FUNDS_TOOL, GET_STOCK_HOLDINGS_TOOL,
   GET_EPF_BALANCE_TOOL, GET_EPF_HISTORY_TOOL, GET_NPS_ACCOUNTS_TOOL, GET_PPF_ACCOUNTS_TOOL,
@@ -837,6 +906,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     BOOKMARK_TRANSACTION_TOOL,
     SET_TRANSACTION_NOTE_TOOL,
     SET_CASH_FLOW_EXCLUSION_TOOL,
+    LIST_FOLD_CATEGORIES_TOOL,
+    FIND_UNCATEGORIZED_TOOL,
+    SET_TRANSACTION_CATEGORY_TOOL,
+    SET_TRANSACTION_MERCHANT_TOOL,
     GET_WEEKLY_DIGEST_TOOL,
     GET_TAX_YEAR_REPORT_TOOL,
     GET_UNUSUAL_TRANSACTIONS_TOOL,
@@ -1289,6 +1362,163 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       });
 
       return { content: [{ type: "text", text }] };
+    }
+
+    // ── list_fold_categories (read-only) ────────────────────────────────────
+    if (request.params.name === "list_fold_categories") {
+      const type = request.params.arguments?.type as string | undefined;
+      const q = String(request.params.arguments?.query ?? "").trim().toLowerCase();
+      const lines: string[] = [];
+      for (const c of FOLD_CATEGORIES) {
+        if (type && !c.types.includes(type)) continue;
+        let subs = c.subcategories.map((x) => x.name);
+        if (q) {
+          const catHit = c.name.toLowerCase().includes(q);
+          const subHits = subs.filter((n) => n.toLowerCase().includes(q));
+          if (!catHit && !subHits.length) continue;
+          if (!catHit) subs = subHits;
+        }
+        lines.push(`${c.name} [${c.types.join("/")}]: ${subs.join(", ")}`);
+      }
+      return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No categories match." }] };
+    }
+
+    // ── find_uncategorized_transactions (read-only) ─────────────────────────
+    if (request.params.name === "find_uncategorized_transactions") {
+      const a = request.params.arguments ?? {};
+      const today = new Date().toISOString().slice(0, 10);
+      const startDate = (a.startDate as string) || new Date(Date.now() - 90 * 864e5).toISOString().slice(0, 10);
+      const endDate = (a.endDate as string) || today;
+      const limit = Math.max(1, Math.min(Number(a.limit ?? 15), 50));
+      const type = a.type === "OUTGOING" || a.type === "INCOMING" ? (a.type as string) : null;
+      const minAmount = Number(a.minAmount ?? 0) || 0;
+      const miscIds = FOLD_CATEGORIES.filter((c) => c.name === "Misc.").map((c) => c.id);
+      const miscList = miscIds.map(() => "?").join(",");
+      const catExpr = "COALESCE(NULLIF(category_id, ''), NULLIF(category, ''))";
+      const needs = `(${catExpr} IS NULL OR ${catExpr} IN (${miscList}))`;
+      const where = `date(timestamp) >= ? AND date(timestamp) <= ? AND amount >= ? ${type ? "AND type = ?" : ""} AND ${needs}`;
+      const params = [startDate, endDate, minAmount, ...(type ? [type] : []), ...miscIds];
+
+      const [{ n, total } = { n: 0, total: 0 }] = await runQuery<any>(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total FROM transactions WHERE ${where}`, params);
+      if (!n) {
+        return { content: [{ type: "text", text: `Nothing needs a category between ${startDate} and ${endDate}. (Run sync_fold_data if you expect more.)` }] };
+      }
+      const rows = await runQuery<any>(
+        `SELECT uuid, timestamp, amount, type, merchant, narration FROM transactions WHERE ${where} ORDER BY amount DESC LIMIT ?`,
+        [...params, limit]);
+
+      // Past behaviour per merchant: the category most often used for it when it WAS categorised.
+      const hist = await runQuery<any>(
+        `SELECT merchant, ${catExpr} AS cat, COUNT(*) AS c FROM transactions
+         WHERE merchant IS NOT NULL AND merchant != '' AND ${catExpr} IS NOT NULL AND ${catExpr} NOT IN (${miscList})
+         GROUP BY merchant, ${catExpr}`, miscIds);
+      const best = new Map<string, { cat: string; c: number }>();
+      for (const h of hist) {
+        const cur = best.get(h.merchant);
+        if (!cur || h.c > cur.c) best.set(h.merchant, { cat: h.cat, c: h.c });
+      }
+
+      let text = `${n} transaction${n === 1 ? "" : "s"} need a category (${fmtAmount(total)} total) between ${startDate} and ${endDate}. Showing the biggest ${rows.length}:\n\n`;
+      for (const r of rows) {
+        const sign = r.type === "INCOMING" ? "+" : "-";
+        const name = truncate(cleanMerchant(r.merchant || r.narration || "Unknown"), 40);
+        const sug = r.merchant ? best.get(r.merchant) : undefined;
+        const sugText = sug ? ` | suggestion: ${describeCategory(sug.cat)} (used ${sug.c}× for this merchant)` : "";
+        text += `${(r.timestamp as string).slice(0, 10)} | ${sign}${fmtAmount(r.amount)} | ${name}${sugText} [ID: ${r.uuid}]\n`;
+      }
+      return { content: [{ type: "text", text }] };
+    }
+
+    // ── set_transaction_category (WRITE, batch) ─────────────────────────────
+    if (request.params.name === "set_transaction_category") {
+      const a = request.params.arguments ?? {};
+      const confirm = a.confirm === true;
+      const changes = Array.isArray(a.changes) ? (a.changes as any[]) : [];
+      if (changes.length < 1 || changes.length > 25) throw new Error("changes must contain 1 to 25 items.");
+
+      // 1) resolve + validate everything BEFORE any write
+      const plan: { id: string; state: accounts.TransactionState; catId: string; subId: string; label: string }[] = [];
+      const problems: string[] = [];
+      const seen = new Set<string>();
+      for (const [i, c] of changes.entries()) {
+        const id = String(c?.transactionId ?? "");
+        try {
+          if (seen.has(id)) throw new Error("listed twice");
+          seen.add(id);
+          const state = await accounts.getTransactionState(foldAccountId, id);
+          const r = resolveCategory(state.type, c.category, c.subcategory);
+          plan.push({ id, state, catId: r.category.id, subId: r.subcategory.id,
+            label: r.subcategory.name.toLowerCase() === r.category.name.toLowerCase() ? r.category.name : `${r.category.name} / ${r.subcategory.name}` });
+        } catch (err: any) {
+          problems.push(`#${i + 1} ${id.slice(0, 8) || "(no id)"}: ${err.message}`);
+        }
+      }
+      if (problems.length) {
+        return { content: [{ type: "text", text: `No changes were made — fix these first:\n${problems.join("\n")}` }] };
+      }
+
+      const line = (p: (typeof plan)[number]) =>
+        `${p.state.type === "INCOMING" ? "+" : "-"}${fmtAmount(p.state.amount)} | ${truncate(p.state.narration, 40)} | ` +
+        `${describeCategory(p.state.category?.id, p.state.category?.subcategory_id)} → ${p.label}`;
+      const todo = plan.filter((p) => !(p.state.category?.id === p.catId && p.state.category?.subcategory_id === p.subId));
+
+      if (!confirm) {
+        return { content: [{ type: "text", text:
+          `PREVIEW ONLY — nothing was changed.\n` + plan.map((p) => `• ${line(p)}${todo.includes(p) ? "" : " (already set)"}`).join("\n") +
+          `\n${todo.length ? `Would update ${todo.length} transaction${todo.length === 1 ? "" : "s"}. Call again with confirm=true to apply.` : "Nothing to change."}` }] };
+      }
+
+      // 2) apply sequentially, report each outcome
+      const done: string[] = [], failed: string[] = [];
+      for (const p of todo) {
+        try {
+          const r = await accounts.writeTransaction(foldAccountId, p.id, { kind: "category", categoryId: p.catId, subcategoryId: p.subId }, false);
+          const ok = r.after?.category?.id === p.catId && r.after?.category?.subcategory_id === p.subId;
+          (ok ? done : failed).push(ok ? `• ${line(p)}` : `• ${line(p)} — Fold did not report the new category`);
+        } catch (err: any) {
+          failed.push(`• ${line(p)} — ${err.message}`);
+        }
+      }
+      return { content: [{ type: "text", text:
+        `${failed.length ? "Partly done" : "Done"}: ${done.length} updated${plan.length - todo.length ? `, ${plan.length - todo.length} already set` : ""}${failed.length ? `, ${failed.length} failed` : ""}.\n` +
+        done.join("\n") + (failed.length ? `\nFAILED:\n${failed.join("\n")}` : "") +
+        `\n(Local synced copy updates on your next sync_fold_data.)` }] };
+    }
+
+    // ── set_transaction_merchant (WRITE) ────────────────────────────────────
+    if (request.params.name === "set_transaction_merchant") {
+      const a = request.params.arguments ?? {};
+      const transactionId = String(a.transactionId ?? "");
+      const query = String(a.merchant ?? "").trim();
+      if (!query) throw new Error("merchant (search text) is required.");
+      const confirm = a.confirm === true;
+
+      const state = await accounts.getTransactionState(foldAccountId, transactionId);
+      const results = await accounts.searchMerchants(foldAccountId, query);
+      let chosen = a.merchantId ? results.find((m) => m.id === a.merchantId) : undefined;
+      if (a.merchantId && !chosen) throw new Error("merchantId wasn't among the matches for that search text. Search again and pick one from the list.");
+      if (!chosen) {
+        const exact = results.filter((m) => m.name.toLowerCase() === query.toLowerCase());
+        chosen = exact.length === 1 ? exact[0] : results.length === 1 ? results[0] : undefined;
+      }
+      const desc = `${state.type === "INCOMING" ? "+" : "-"}${fmtAmount(state.amount)} | ${truncate(state.narration, 50)} | current merchant: ${state.merchant?.name ?? "(none)"}`;
+
+      if (!chosen) {
+        return { content: [{ type: "text", text: results.length
+          ? `${desc}\nSeveral merchants match "${query}". Ask the user which one, then call again with merchantId:\n` +
+            results.map((m) => `• ${m.name} (${m.type}) [merchantId: ${m.id}]`).join("\n")
+          : `${desc}\nNo merchant in Fold's directory matches "${query}". Try a shorter name.` }] };
+      }
+      if (!confirm) {
+        const same = state.merchant?.id === chosen.id;
+        return { content: [{ type: "text", text: `PREVIEW ONLY — nothing was changed.\n${desc}\n` +
+          (same ? "Already set to that merchant." : `Would change the merchant to "${chosen.name}" (${chosen.type}). Call again with confirm=true to apply.`) }] };
+      }
+      const r = await accounts.writeTransaction(foldAccountId, transactionId, { kind: "merchant", merchant: chosen }, false);
+      if (!r.changed) return { content: [{ type: "text", text: `No change needed — already set to "${chosen.name}".` }] };
+      const ok = r.after?.merchant?.id === chosen.id;
+      return { content: [{ type: "text", text: `${ok ? "Done" : "WARNING: Fold did not report the expected state"}: merchant ${r.before.merchant?.name ?? "(none)"} → ${chosen.name}.` }] };
     }
 
     // ── Write tools: bookmark_transaction / set_transaction_note / set_cash_flow_exclusion ──

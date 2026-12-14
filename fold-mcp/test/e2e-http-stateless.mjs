@@ -22,6 +22,19 @@ await db.executeMultiple(fs.readFileSync(path.resolve(here, "..", "schema", "tur
 await db.execute(`INSERT INTO fold_accounts (id,label,phone,fold_user_uuid,status,is_active) VALUES ('acc-1','Me','9999999999','${USER}','active',1)`);
 await db.execute(`INSERT INTO fold_account_secrets VALUES ('acc-1','valid-access','refresh-0','dev')`);
 await db.execute(`INSERT INTO oauth_tokens VALUES ('mcp-token','mcp-refresh','client-1','',${Math.floor(Date.now() / 1000) + 3600})`);
+const TRANSPORT = "f181114a-e486-4860-acc5-d95822a9d73f";
+const ins = (uuid, amount, type, merchant, catId, daysAgo) => db.execute({
+  sql: `INSERT INTO transactions (fold_account_id, uuid, amount, timestamp, type, merchant, narration, category, category_id) VALUES ('acc-1', ?, ?, ?, ?, ?, ?, ?, ?)`,
+  args: [uuid, amount, new Date(Date.now() - daysAgo * 864e5).toISOString(), type, merchant, `CARD/${merchant}`, catId, catId] });
+const { FOLD_CATEGORIES } = await import("../build/foldCategories.js");
+const MISC_ID = FOLD_CATEGORIES.find((c) => c.name === "Misc.").id;
+await ins("t-big", 4000, "OUTGOING", "BIG TREE ENTERTAIN", "", 3);          // uncategorised, biggest
+await ins("t-rap1", 90, "OUTGOING", "Rapido", TRANSPORT, 10);                // categorised history for Rapido
+await ins("t-rap2", 80, "OUTGOING", "Rapido", TRANSPORT, 11);
+await ins("t-rap3", 120, "OUTGOING", "Rapido", "", 2);                       // uncategorised -> suggestion Transport
+await ins("t-misc", 500, "OUTGOING", "Some Shop", MISC_ID, 4);               // catch-all counts as needing a category
+await ins("t-ok", 9999, "OUTGOING", "Done Already", TRANSPORT, 1);           // categorised: must NOT be listed
+await ins("t-in", 700, "INCOMING", "Friend", "", 5);                         // uncategorised income
 db.close();
 
 // mock Fold
@@ -89,6 +102,17 @@ try {
     assert.match(stale.data.result.content[0].text, /^Done/);
   });
   check("write reached Fold exactly once", () => assert.equal(foldReqs.filter((r) => r.startsWith("PATCH")).length, 1));
+
+  const un = (await callTool("find_uncategorized_transactions", {})).data.result.content[0].text;
+  console.log("--- find_uncategorized ---\n" + un + "\n");
+  check("finder lists uncategorised + Misc., biggest first", () => {
+    assert.match(un, /4 transactions need a category|5 transactions need a category/);
+    assert.ok(un.indexOf("t-big") < un.indexOf("t-misc") && un.indexOf("t-misc") < un.indexOf("t-rap3"));
+  });
+  check("finder never lists already-categorised transactions", () => assert.ok(!un.includes("t-ok") && !un.includes("t-rap1")));
+  check("finder suggests the merchant's usual category from history", () => assert.match(un, /Rapido.*suggestion: Transport \(used 2× for this merchant\)/));
+  const only = (await callTool("find_uncategorized_transactions", { type: "OUTGOING", minAmount: 400 })).data.result.content[0].text;
+  check("type/minAmount filters work", () => { assert.ok(!only.includes("t-in") && !only.includes("t-rap3")); assert.ok(only.includes("t-big") && only.includes("t-misc")); });
 
   const noAuth = await fetch(`http://127.0.0.1:${PORT}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   check("requests without a valid token are still rejected", () => assert.equal(noAuth.status, 401));

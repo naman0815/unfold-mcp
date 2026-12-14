@@ -398,7 +398,8 @@ export async function getInvestments(accountId: string): Promise<InvestmentsData
 }
 
 // ─── Writes (native TypeScript — no Go binary needed) ────────────────────────
-import { FoldClient, type TokenStore, type TransactionState } from "./foldApi.js";
+import { FoldClient, type TokenStore, type TransactionState, type MerchantRef } from "./foldApi.js";
+export type { TransactionState };
 
 /** Where the Go CLI keeps its config in sqlite (single-account) mode — same dir logic as Go's os.UserConfigDir(). */
 function cliConfigPath(): string {
@@ -457,7 +458,9 @@ function tursoTokenStore(accountId: string): TokenStore {
 export type TransactionChange =
   | { kind: "bookmark"; value: boolean }
   | { kind: "note"; value: string }
-  | { kind: "cashflow_excluded"; value: boolean };
+  | { kind: "cashflow_excluded"; value: boolean }
+  | { kind: "category"; categoryId: string; subcategoryId: string }
+  | { kind: "merchant"; merchant: MerchantRef };
 
 export interface WriteResult {
   dry_run: boolean;
@@ -471,6 +474,8 @@ function changeToFields(c: TransactionChange) {
     case "bookmark": return { is_bookmarked: c.value };
     case "note": return { notes: c.value };
     case "cashflow_excluded": return { excluded_from_cash_flow: c.value };
+    case "category": return { category: { id: c.categoryId, subcategory_id: c.subcategoryId } };
+    case "merchant": return { merchant: { id: c.merchant.id, name: c.merchant.name, type: c.merchant.type } };
   }
 }
 
@@ -479,6 +484,8 @@ function alreadyApplied(before: TransactionState, c: TransactionChange): boolean
     case "bookmark": return before.is_bookmarked === c.value;
     case "note": return (before.notes ?? "") === c.value;
     case "cashflow_excluded": return before.excluded_from_cash_flow === c.value;
+    case "category": return before.category?.id === c.categoryId && before.category?.subcategory_id === c.subcategoryId;
+    case "merchant": return before.merchant?.id === c.merchant.id;
   }
 }
 
@@ -493,13 +500,35 @@ export async function writeTransaction(
   dryRun: boolean
 ): Promise<WriteResult> {
   if (change.kind === "note" && change.value.length > 1000) throw new Error("Note is too long (max 1000 characters).");
-  const client = new FoldClient(backend === "turso" ? tursoTokenStore(accountId) : sqliteTokenStore());
+  const client = clientFor(accountId);
   try {
     const before = await client.getTransaction(transactionId);
     if (dryRun) return { dry_run: true, changed: !alreadyApplied(before, change), before };
     if (alreadyApplied(before, change)) return { dry_run: false, changed: false, before, after: before };
     const after = await client.patchTransaction(transactionId, changeToFields(change));
     return { dry_run: false, changed: true, before, after };
+  } catch (err: any) {
+    throw new Error(scrubSecrets(String(err?.message ?? err)));
+  }
+}
+
+function clientFor(accountId: string): FoldClient {
+  return new FoldClient(backend === "turso" ? tursoTokenStore(accountId) : sqliteTokenStore());
+}
+
+/** Read-only: current state of one transaction (used to resolve names before previewing a write). */
+export async function getTransactionState(accountId: string, transactionId: string): Promise<TransactionState> {
+  try {
+    return await clientFor(accountId).getTransaction(transactionId);
+  } catch (err: any) {
+    throw new Error(scrubSecrets(String(err?.message ?? err)));
+  }
+}
+
+/** Read-only: search Fold's merchant directory. */
+export async function searchMerchants(accountId: string, query: string): Promise<MerchantRef[]> {
+  try {
+    return await clientFor(accountId).searchMerchants(query);
   } catch (err: any) {
     throw new Error(scrubSecrets(String(err?.message ?? err)));
   }

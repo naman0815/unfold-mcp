@@ -22,6 +22,8 @@ export interface TokenStore {
   saveTokens(access: string, refresh: string): Promise<void>;
 }
 
+export interface MerchantRef { id: string; name: string; type: string }
+
 export interface TransactionState {
   uuid: string;
   amount: number;
@@ -30,6 +32,8 @@ export interface TransactionState {
   notes: string | null;
   is_bookmarked: boolean;
   excluded_from_cash_flow: boolean;
+  category: { id: string | null; subcategory_id: string | null } | null;
+  merchant: MerchantRef | null;
 }
 
 export function apiBase(): string {
@@ -119,6 +123,8 @@ export class FoldClient {
       notes: d.notes ?? null,
       is_bookmarked: Boolean(d.is_bookmarked),
       excluded_from_cash_flow: Boolean(d.excluded_from_cash_flow),
+      category: d.category ? { id: d.category.id ?? null, subcategory_id: d.category.subcategory_id ?? null } : null,
+      merchant: d.merchant?.id ? { id: d.merchant.id, name: d.merchant.name ?? "", type: d.merchant.type ?? "" } : null,
     };
   }
 
@@ -130,9 +136,19 @@ export class FoldClient {
   /**
    * PATCH a transaction. Body shapes are copied from requests captured from the Fold app:
    *   {"is_bookmarked": bool} | {"notes": string} | {"excluded_from_cash_flow": bool}
+   *   {"category": {"id", "subcategory_id"}} | {"merchant": {"id", "name", "type"}}
    */
-  async patchTransaction(id: string, fields: Partial<Pick<TransactionState, "is_bookmarked" | "notes" | "excluded_from_cash_flow">>): Promise<TransactionState> {
+  async patchTransaction(id: string, fields: Record<string, unknown>): Promise<TransactionState> {
     assertUuid(id);
     return FoldClient.toState((await this.request("PATCH", `${await this.txnPath()}/${id}`, fields)).data);
+  }
+
+  /** Search Fold's merchant directory (captured: GET /v1/merchants/?search=…&limit=…; note the trailing slash). */
+  async searchMerchants(query: string, limit = 10): Promise<MerchantRef[]> {
+    const q = encodeURIComponent(query.slice(0, 80));
+    const json = await this.request("GET", `/v1/merchants/?search=${q}&limit=${Math.min(Math.max(limit, 1), 25)}`);
+    return (Array.isArray(json?.data) ? json.data : [])
+      .filter((m: any) => m?.id && m?.name)
+      .map((m: any) => ({ id: m.id, name: m.name, type: m.type ?? "fold" }));
   }
 }
