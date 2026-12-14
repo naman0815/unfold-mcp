@@ -23,6 +23,22 @@ function required(name: string): string {
   return v;
 }
 
+/**
+ * Deno Deploy sets DENO_DEPLOY_APP_SLUG / DENO_DEPLOY_ORG_SLUG / DENO_DEPLOY_BUILD_ID /
+ * DENO_TIMELINE at runtime. Production lives at https://<app>.<org>.deno.net and each
+ * preview revision at https://<app>-<buildId>.<org>.deno.net, so no manual URL setting is needed.
+ */
+function denoDeployUrl(): string | undefined {
+  if (process.env.DENO_DEPLOY !== "true") return undefined;
+  const app = optional("DENO_DEPLOY_APP_SLUG");
+  const org = optional("DENO_DEPLOY_ORG_SLUG");
+  if (!app || !org) return undefined;
+  const build = optional("DENO_DEPLOY_BUILD_ID");
+  const isPreview = (optional("DENO_TIMELINE") ?? "").startsWith("preview/");
+  const host = isPreview && build ? `${app}-${build}.${org}.deno.net` : `${app}.${org}.deno.net`;
+  return `https://${host}`;
+}
+
 export const config = {
   /** HTTP port for the remote (StreamableHTTP) transport. Render sets this automatically. */
   port: Number(optional("PORT") ?? 3000),
@@ -44,10 +60,10 @@ export const config = {
    * Public HTTPS URL of the deployed server, used as the OAuth issuer + redirect
    * validation (Phase 4+). Falls back to RENDER_EXTERNAL_URL, which Render sets
    * automatically on every web service — so a Render deploy needs no manual
-   * PUBLIC_BASE_URL config at all. Only required explicitly for local HTTP testing
-   * or non-Render hosts.
+   * PUBLIC_BASE_URL config at all. Also auto-detected on Deno Deploy. Only required explicitly for local HTTP testing
+   * or other hosts.
    */
   get publicBaseUrl(): string {
-    return optional("PUBLIC_BASE_URL") ?? required("RENDER_EXTERNAL_URL");
+    return optional("PUBLIC_BASE_URL") ?? optional("RENDER_EXTERNAL_URL") ?? denoDeployUrl() ?? required("PUBLIC_BASE_URL");
   },
 } as const;
