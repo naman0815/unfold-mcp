@@ -149,6 +149,13 @@ try {
   check("finder: Jio suggestion carries the subcategory", () => assert.match(un2, /Jio.*suggestion: Bill \/ Phone/));
   check("finder: outgoing Pal gets no Earnings suggestion", () => assert.ok(!/Pal.*suggestion/.test(un2)));
 
+  const dbg = await fetch(`http://127.0.0.1:${PORT}/debug/requests?key=pw`);
+  const dbgText = await dbg.text();
+  check("debug log shows recent requests with the right key", () => { assert.equal(dbg.status, 200); assert.match(dbgText, /POST \/mcp -> 200/); });
+  check("debug log hides itself with a wrong key", async () => {});
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/debug/requests?key=nope`)).status, 404);
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/debug/requests`)).status, 404);
+
   const noAuth = await fetch(`http://127.0.0.1:${PORT}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   check("requests without a valid token are still rejected", () => assert.equal(noAuth.status, 401));
   console.log(`\nALL ${passed} CHECKS PASSED`);

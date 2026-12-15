@@ -2615,6 +2615,8 @@ async function main() {
  * can only ever be connect()ed to a single transport, hence createServer()
  * being called fresh per session below rather than reusing one global server.
  */
+const recentRequests: string[] = [];
+
 async function startHttpServer(): Promise<void> {
   const app = express();
   // Render (like Heroku/most PaaS) sits behind a reverse proxy and sets
@@ -2634,9 +2636,22 @@ async function startHttpServer(): Promise<void> {
         ? ` rpc=${b.method}${b.params?.name ? `:${b.params.name}` : ""}` : "";
       const why = res.statusCode === 401 || res.statusCode === 403
         ? ` www-authenticate=${String(res.getHeader("www-authenticate") ?? "").slice(0, 160)}` : "";
-      console.error(`[http] ${req.method} ${req.path} -> ${res.statusCode} ${Date.now() - t0}ms${rpc}${why}`);
+      const line = `[http] ${req.method} ${req.path} -> ${res.statusCode} ${Date.now() - t0}ms${rpc}${why}`;
+      console.error(line);
+      recentRequests.push(`${new Date().toISOString()} ${line.slice(7)} ua=${String(req.headers["user-agent"] ?? "").slice(0, 60)}`);
+      if (recentRequests.length > 200) recentRequests.shift();
     });
     next();
+  });
+
+  // Phone-friendly diagnostics when the host's log viewer is hard to reach: the last 200 requests
+  // (route, status, timing — no bodies, no tokens). Requires the shared password as ?key=.
+  app.get("/debug/requests", (req, res) => {
+    const key = String(req.query.key ?? "");
+    const want = config.mcpSharedPassword;
+    const ok = key.length === want.length && crypto.timingSafeEqual(Buffer.from(key), Buffer.from(want));
+    if (!ok) return res.status(404).send("Not found");
+    res.type("text/plain").send(recentRequests.slice().reverse().join("\n") || "(no requests yet)");
   });
 
   const issuerUrl = new URL(config.publicBaseUrl);
