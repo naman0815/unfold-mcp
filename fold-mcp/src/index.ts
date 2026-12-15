@@ -2737,7 +2737,19 @@ async function startHttpServer(): Promise<void> {
   });
 }
 
-main().catch((error) => {
+main().catch(async (error) => {
   console.error("Fatal error:", error);
+  // On a host where logs are hard to reach (e.g. a phone), exiting silently just shows "failed to start".
+  // Instead, keep a tiny server up on PORT so the reason is readable in a browser at /healthz.
+  if (process.env.MCP_TRANSPORT === "http" && process.env.PORT) {
+    const { createServer } = await import("http");
+    const msg = String((error as Error)?.message ?? error).slice(0, 500);
+    createServer((_req, res) => {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "text/plain; charset=utf-8");
+      res.end(`Fold MCP failed to start:\n${msg}\n`);
+    }).listen(Number(process.env.PORT), () => console.error(`Serving startup error on port ${process.env.PORT}`));
+    return;
+  }
   process.exit(1);
 });
