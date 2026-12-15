@@ -1169,24 +1169,37 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       // explicitly rather than reading it from context, so it keeps running
       // correctly after this request handler returns.
       startKeepAliveIfNeeded();
-      runBatchesConcurrent(foldAccountId, batches, 3, (_idx, from, to, result) => {
+      const results: string[] = [];
+      let failed = 0;
+      const job = runBatchesConcurrent(foldAccountId, batches, 3, (_idx, from, to, result) => {
         if (result instanceof Error) {
+          failed++;
+          results.push(`✗ ${from} → ${to}: ${result.message.slice(0, 300)}`);
           console.error(`sync_fold_data: batch ${from} → ${to} failed: ${result.message}`);
         } else {
+          results.push(`✓ ${from} → ${to}: ${result}`);
           console.error(`sync_fold_data: batch ${from} → ${to} — ${result}`);
         }
       })
-        .catch((err) => console.error("sync_fold_data: background sync failed:", err))
+        .catch((err) => { failed++; results.push(`✗ ${String(err).slice(0, 300)}`); console.error("sync_fold_data: background sync failed:", err); })
         .finally(() => stopKeepAliveIfDone());
 
+      // Serverless hosts (Deno Deploy) freeze or recycle an instance once the response is sent, which silently
+      // killed fire-and-forget syncs. So wait for the sync (up to ~50s, under typical MCP client timeouts)
+      // and only fall back to "still running" for very long ranges.
+      const WAIT_MS = Number(process.env.SYNC_WAIT_MS ?? 50000);
+      const finished = await Promise.race([job.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), WAIT_MS))]);
+      if (finished) {
+        const head = failed ? `⚠️ Sync finished with ${failed} failed batch${failed === 1 ? "" : "es"} (${startDate} → ${endDate})`
+                            : `✅ Sync finished (${startDate} → ${endDate})`;
+        return { content: [{ type: "text", text: [head, ...results, "", "Call get_sync_status to see the totals."].join("\n") }] };
+      }
       const mins = Math.ceil(estimatedSecs / 60);
-      const lines = [
-        `🚀 Started ${batches.length} sync batch${batches.length === 1 ? "" : "es"} in background (${startDate} → ${endDate})`,
-        `   Estimated time: ~${estimatedSecs < 60 ? `${estimatedSecs}s` : `${mins} min`}`,
-        ``,
-        `Call get_sync_status to check progress — it will show the live transaction count as batches land.`,
-      ];
-      return { content: [{ type: "text", text: lines.join("\n") }] };
+      return { content: [{ type: "text", text: [
+        `⏳ Sync of ${batches.length} batches (${startDate} → ${endDate}) is still running after ${Math.round(WAIT_MS / 1000)}s (estimated ~${mins} min).`,
+        `Finished so far: ${results.length}/${batches.length}. On serverless hosting a long sync can be cut off — if get_sync_status stops moving, re-run with a shorter startDate/endDate range.`,
+        ...results,
+      ].join("\n") }] };
     }
 
     // ── get_sync_status ─────────────────────────────────────────────────────
