@@ -10,3 +10,8 @@ db.sqlite
 tx.log
 unfold_patched
 *.DS_Store
+unfold_cli/unfold
+unfold_patched
+fold-mcp/bin
+fold-mcp/test
+docs
