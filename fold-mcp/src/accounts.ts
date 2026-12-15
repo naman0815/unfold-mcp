@@ -183,7 +183,12 @@ function runCli(args: string[], timeoutMs: number): Promise<{ code: number; stdo
     const child = spawn(resolveCli(), [...args, "-v"], { cwd: cliDir });
     let stdout = "", stderr = "";
     child.stdout?.on("data", (d) => { stdout += d; });
-    child.stderr?.on("data", (d) => { stderr += d; });
+    let errKill: NodeJS.Timeout | null = null;
+    child.stderr?.on("data", (d) => {
+      stderr += d;
+      // On any error the CLI logs it and then hangs forever (see quirk above): surface it in ~3s, not at the timeout.
+      if (!errKill && /\sERR\s/.test(String(d))) errKill = setTimeout(() => child.kill(), 3000);
+    });
     const timer = setTimeout(() => {
       child.kill();
       reject(new Error(
@@ -191,7 +196,7 @@ function runCli(args: string[], timeoutMs: number): Promise<{ code: number; stdo
         `Partial stdout: ${scrubSecrets(stdout.trim()) || "(none)"} | Partial stderr: ${scrubSecrets(stderr.trim()) || "(none)"}`
       ));
     }, timeoutMs);
-    child.on("close", (code) => { clearTimeout(timer); resolve({ code: code ?? -1, stdout, stderr }); });
+    child.on("close", (code) => { clearTimeout(timer); if (errKill) clearTimeout(errKill); resolve({ code: code ?? -1, stdout, stderr }); });
     child.on("error", (err) => { clearTimeout(timer); reject(err); });
   });
 }

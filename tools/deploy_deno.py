@@ -28,9 +28,14 @@ def main():
     production = "--production" in sys.argv
     label = sys.argv[sys.argv.index("--label") + 1] if "--label" in sys.argv else "manual"
     os.makedirs(os.path.join(ROOT, "fold-mcp", "bin"), exist_ok=True)
-    env = dict(os.environ, CGO_ENABLED="0", GOOS="linux", GOARCH="amd64")
-    subprocess.run(["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "../fold-mcp/bin/unfold_patched", "."],
+    # CGO is REQUIRED: the CLI uses go-sqlite3. A CGO_ENABLED=0 build starts fine but fails every sync.
+    # Static + netgo so it runs on Deno Deploy regardless of its glibc. Verified by fold-mcp/test/e2e-sync.mjs.
+    env = dict(os.environ, CGO_ENABLED="1", GOOS="linux", GOARCH="amd64")
+    subprocess.run(["go", "build", "-trimpath", "-tags", "netgo osusergo", "-ldflags", "-s -w -linkmode external -extldflags -static",
+                    "-o", "../fold-mcp/bin/unfold_patched", "."],
                    cwd=os.path.join(ROOT, "unfold_cli"), env=env, check=True)
+    # Never ship without the full end-to-end test (real Go CLI + mock Fold + the server).
+    subprocess.run(["npm", "run", "test:e2e"], cwd=os.path.join(ROOT, "fold-mcp"), check=True)
     base = os.path.join(ROOT, "fold-mcp")
     assets = {}
     def add(rel, binary=False):
