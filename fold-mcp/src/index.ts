@@ -2650,7 +2650,13 @@ async function startHttpServer(): Promise<void> {
     const key = String(req.query.key ?? "");
     const want = config.mcpSharedPassword;
     const ok = key.length === want.length && crypto.timingSafeEqual(Buffer.from(key), Buffer.from(want));
-    if (!ok) return res.status(404).send("Not found");
+    if (!ok) {
+      // Temporary aid for phone debugging: say whether the typed key and the stored password differ in length
+      // (a stray space/newline is the usual culprit). Reveals only a length, never content.
+      if (req.query.key === undefined) return res.status(404).send("Not found");
+      const trimmedMatch = key.trim() === want.trim();
+      return res.status(404).send(`Not found (key length ${key.length}, stored password length ${want.length}${trimmedMatch ? ", they match once spaces are trimmed" : ""})`);
+    }
     res.type("text/plain").send(recentRequests.slice().reverse().join("\n") || "(no requests yet)");
   });
 
