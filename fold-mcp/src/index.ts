@@ -23,7 +23,7 @@ import { checkForUpdates } from "./updateCheck.js";
 import { FOLD_CATEGORIES } from "./foldCategories.js";
 import { resolveCategory, describeCategory } from "./categoryResolve.js";
 import { config } from "./config.js";
-import { TursoOAuthProvider } from "./oauth/store.js";
+import { TursoOAuthProvider, recentErrors } from "./oauth/store.js";
 
 // ─── Paths ───────────────────────────────────────────────────────────────────
 const __filename = fileURLToPath(import.meta.url);
@@ -2657,7 +2657,8 @@ async function startHttpServer(): Promise<void> {
       const trimmedMatch = key.trim() === want.trim();
       return res.status(404).send(`Not found (key length ${key.length}, stored password length ${want.length}${trimmedMatch ? ", they match once spaces are trimmed" : ""})`);
     }
-    res.type("text/plain").send(recentRequests.slice().reverse().join("\n") || "(no requests yet)");
+    const errs = recentErrors.slice().reverse().join("\n");
+    res.type("text/plain").send((errs ? `ERRORS:\n${errs}\n\nREQUESTS:\n` : "") + (recentRequests.slice().reverse().join("\n") || "(no requests yet)"));
   });
 
   const issuerUrl = new URL(config.publicBaseUrl);

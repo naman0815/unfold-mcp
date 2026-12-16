@@ -13,6 +13,15 @@ import { getTurso } from "../storage/turso.js";
 import { config } from "../config.js";
 import { renderLoginPage } from "./loginPage.js";
 
+/** Recent server-side errors, surfaced by /debug/requests next to the request log. */
+export const recentErrors: string[] = [];
+export function reportError(where: string, err: unknown): void {
+  const msg = String((err as Error)?.message ?? err).replace(/\s+/g, " ").slice(0, 300);
+  console.error(`[error] ${where}: ${msg}`);
+  recentErrors.push(`${new Date().toISOString()} ${where}: ${msg}`);
+  if (recentErrors.length > 50) recentErrors.shift();
+}
+
 const ACCESS_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // small trusted group; shorter than before to limit blast radius of a leaked token, refresh rotation covers renewal
 const AUTH_CODE_TTL_SECONDS = 5 * 60;
 const ORPHANED_CLIENT_GRACE_SECONDS = 24 * 3600; // registered but never completed /authorize within this window gets swept
@@ -79,10 +88,16 @@ class TursoClientsStore implements OAuthRegisteredClientsStore {
       client_id: crypto.randomUUID(),
       client_id_issued_at: nowSeconds(),
     };
-    await getTurso().execute({
-      sql: `INSERT INTO oauth_clients (client_id, client_secret, metadata_json) VALUES (?, ?, ?)`,
-      args: [full.client_id, full.client_secret ?? null, JSON.stringify(full)],
-    });
+    try {
+      await getTurso().execute({
+        sql: `INSERT INTO oauth_clients (client_id, client_secret, metadata_json) VALUES (?, ?, ?)`,
+        args: [full.client_id, full.client_secret ?? null, JSON.stringify(full)],
+      });
+    } catch (err) {
+      // The SDK turns any failure here into an opaque 500; keep the real reason in the logs and /debug/requests.
+      reportError("registerClient", err);
+      throw err;
+    }
     return full;
   }
 }
