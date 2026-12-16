@@ -9,7 +9,9 @@ import "dotenv/config";
  */
 
 function optional(name: string): string | undefined {
-  const v = process.env[name];
+  // Trim: values typed or pasted into a hosting console on a phone often carry a stray space or newline,
+  // which silently breaks passwords, tokens and URLs.
+  const v = process.env[name]?.trim();
   return v && v.length > 0 ? v : undefined;
 }
 

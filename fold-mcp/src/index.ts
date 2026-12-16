@@ -2647,7 +2647,7 @@ async function startHttpServer(): Promise<void> {
   // Phone-friendly diagnostics when the host's log viewer is hard to reach: the last 200 requests
   // (route, status, timing — no bodies, no tokens). Requires the shared password as ?key=.
   app.get("/debug/requests", (req, res) => {
-    const key = String(req.query.key ?? "");
+    const key = String(req.query.key ?? "").trim();
     const want = config.mcpSharedPassword;
     const ok = key.length === want.length && crypto.timingSafeEqual(Buffer.from(key), Buffer.from(want));
     if (!ok) {

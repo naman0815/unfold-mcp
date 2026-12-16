@@ -107,7 +107,7 @@ export class TursoOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    if (!constantTimeEqual(submittedPassword, config.mcpSharedPassword)) {
+    if (!constantTimeEqual(submittedPassword.trim(), config.mcpSharedPassword)) {
       res.status(401).type("html").send(renderLoginPage({ client, params, error: "Incorrect password." }));
       return;
     }

@@ -68,7 +68,7 @@ let proc;
 const start = async () => {
   proc = spawn(process.execPath, [path.resolve(here, "..", "build", "index.js")], {
     env: { ...process.env, MCP_TRANSPORT: "http", PORT: String(PORT), TURSO_DATABASE_URL: `file:${dbFile}`, TURSO_AUTH_TOKEN: "x",
-      MCP_SHARED_PASSWORD: "pw", PUBLIC_BASE_URL: `http://127.0.0.1:${PORT}`, UNFOLD_API_BASE: `http://127.0.0.1:${fold.address().port}`,
+      MCP_SHARED_PASSWORD: "pw ", /* stray space on purpose: must be trimmed */ PUBLIC_BASE_URL: `http://127.0.0.1:${PORT}`, UNFOLD_API_BASE: `http://127.0.0.1:${fold.address().port}`,
       DENO_DEPLOY: "" },
     stdio: ["ignore", "ignore", "pipe"],
   });
